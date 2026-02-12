@@ -35,6 +35,7 @@ Thumbs.db
 input/
 output/
 test_output.jpg
+ref/
 
 # --- Downloaded models / caches ---
 .cache/
