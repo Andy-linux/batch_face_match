@@ -128,6 +128,10 @@
 
 ### 3.4 `io`
 
+> 当前默认并发值已按“20+ 核、100G+ 内存”机器上调：
+> `prefetch_workers=48`、`prefetch_inflight=512`、`match_workers=48`、`gpu_result_queue_size=512`。
+> 如果你的机器核数/内存更小，可适当下调这些值。
+
 | `CONFIG` 路径 | CLI 参数 | 说明 |
 |---|---|---|
 | `io.prefetch_workers` | `--prefetch-workers` | cache 阶段读图预取线程数（`cv2.imread` 并发）。 |
