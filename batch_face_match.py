@@ -32,7 +32,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -53,6 +53,9 @@ try:
 except Exception:
     pa = None
     pq = None
+
+if TYPE_CHECKING:
+    import pyarrow as pa_types
 
 # -----------------------------------------------------------------------------
 # Config Zone
@@ -939,7 +942,7 @@ def compute_pose_features(
 # Parquet Schemas / Sinks
 # -----------------------------------------------------------------------------
 
-def get_result_schema() -> "pa.Schema":
+def get_result_schema() -> pa_types.Schema:
     if pa is None:
         raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
     return pa.schema(
@@ -995,7 +998,7 @@ def get_result_schema() -> "pa.Schema":
         ]
     )
 
-def get_cache_schema() -> "pa.Schema":
+def get_cache_schema() -> pa_types.Schema:
     if pa is None:
         raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
     return pa.schema(
@@ -1042,7 +1045,7 @@ class RollingParquetSink:
         self,
         output_dir: Path,
         file_prefix: str,
-        schema: "pa.Schema",
+        schema: pa_types.Schema,
         flush_rows: int,
         max_rows_per_file: int,
         max_file_mb: int,
@@ -1166,7 +1169,7 @@ class PartitionedRollingParquetSink:
         self,
         base_dir: Path,
         file_prefix: str,
-        schema: "pa.Schema",
+        schema: pa_types.Schema,
         flush_rows: int,
         max_rows_per_file: int,
         max_file_mb: int,
