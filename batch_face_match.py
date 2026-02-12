@@ -90,11 +90,13 @@ CONFIG = {
         "state_db": "output/runtime_state.sqlite3",
         "max_retries": 3,
         "stale_running_seconds": 900,
-        "log_every_images": 200,
+        "log_every_images": 1000,
     },
     "output": {
         "result_root": "output/match_results",
         "cache_root": "output/post_face_cache",
+        "annotated_image_root": "output/match_annotated_images",
+        "emit_annotated_images": False,
         "reference_cache_root": "output/reference_embedding_cache",
         "cache_input_root": None,
         "meta_json": "output/match_run_meta.json",
@@ -111,12 +113,12 @@ CONFIG = {
         "max_open_cache_partitions": 16,
     },
     "io": {
-        "prefetch_workers": 32,
-        "prefetch_inflight": 128,
-        "match_workers": 32,
+        "prefetch_workers": 48,
+        "prefetch_inflight": 512,
+        "match_workers": 48,
         "gpu_device_ids": "0,1,2,3",
         "gpu_task_split": "post-hash",  # post-hash | round-robin
-        "gpu_result_queue_size": 128,
+        "gpu_result_queue_size": 512,
     },
     "model": {
         "model_pack": "buffalo_l",
@@ -367,8 +369,17 @@ class ReferenceEmbeddingCache:
             "load_errors": 0,
             "write_errors": 0,
         }
+        self._stats_lock = threading.Lock()
         if self.enabled:
             self.root.mkdir(parents=True, exist_ok=True)
+
+    def _bump(self, key: str, value: int = 1) -> None:
+        with self._stats_lock:
+            self.stats[key] = int(self.stats.get(key, 0)) + int(value)
+
+    def snapshot_stats(self) -> Dict[str, int]:
+        with self._stats_lock:
+            return {str(k): int(v) for k, v in self.stats.items()}
 
     def _cache_key(self, reference_id: str, image_path: str) -> str:
         path = Path(image_path)
@@ -405,7 +416,7 @@ class ReferenceEmbeddingCache:
         key = self._cache_key(reference_id, image_path)
         cache_path = self._cache_file(key)
         if not cache_path.exists():
-            self.stats["misses"] += 1
+            self._bump("misses")
             return None
 
         try:
@@ -414,11 +425,11 @@ class ReferenceEmbeddingCache:
             det_score = float(data["det_score"])
             if embedding.ndim != 1 or embedding.size == 0:
                 raise ValueError("invalid embedding shape")
-            self.stats["hits"] += 1
+            self._bump("hits")
             return embedding, det_score
         except Exception:
-            self.stats["load_errors"] += 1
-            self.stats["misses"] += 1
+            self._bump("load_errors")
+            self._bump("misses")
             return None
 
     def save(
@@ -444,9 +455,9 @@ class ReferenceEmbeddingCache:
                     det_score=np.float32(det_score),
                 )
             os.replace(str(tmp_path), str(cache_path))
-            self.stats["writes"] += 1
+            self._bump("writes")
         except Exception:
-            self.stats["write_errors"] += 1
+            self._bump("write_errors")
             try:
                 if tmp_path.exists():
                     tmp_path.unlink()
@@ -1751,94 +1762,15 @@ def load_reference_embeddings(
     for ref_idx, (reference_id, raw_paths) in enumerate(sorted(references.items()), 1):
         if ref_idx % 100 == 0:
             print(f"[DEBUG] Processing reference {ref_idx}/{total_refs}: {reference_id}")
-        resolved_paths = [str(resolve_path(path_text, base_dir)) for path_text in raw_paths]
-        info = ReferenceInfo(
+        info = build_reference_info_with_app(
+            app=app,
             reference_id=reference_id,
-            raw_paths=list(raw_paths),
-            resolved_paths=resolved_paths,
-            valid_image_paths=[],
-            valid_det_scores=[],
-            embedding_matrix=None,
-            embedding_norms=None,
-            status="ERROR",
-            error_message="",
+            raw_paths=raw_paths,
+            base_dir=base_dir,
+            detect_passes=detect_passes,
+            args=args,
+            reference_cache=reference_cache,
         )
-
-        embeddings: List[np.ndarray] = []
-        read_error_count = 0
-        no_face_count = 0
-        no_embedding_count = 0
-
-        for resolved in resolved_paths:
-            if reference_cache is not None:
-                cached = reference_cache.load(reference_id, resolved)
-                if cached is not None:
-                    cached_embedding, cached_det_score = cached
-                    embeddings.append(cached_embedding.astype(np.float32))
-                    info.valid_image_paths.append(resolved)
-                    info.valid_det_scores.append(float(cached_det_score))
-                    continue
-
-            image = cv2.imread(resolved)
-            if image is None:
-                read_error_count += 1
-                continue
-
-            faces = detect_reference_faces_with_fallback(
-                app=app,
-                image_bgr=image,
-                detect_passes=detect_passes,
-                args=args,
-            )
-            if not faces:
-                no_face_count += 1
-                continue
-
-            best_face = max(
-                faces,
-                key=lambda face: float(getattr(face, "det_score", 0.0) or 0.0),
-            )
-            embedding = getattr(best_face, "embedding", None)
-            if embedding is None:
-                no_embedding_count += 1
-                continue
-
-            embeddings.append(embedding.astype(np.float32))
-            info.valid_image_paths.append(resolved)
-            det_score = float(getattr(best_face, "det_score", 0.0) or 0.0)
-            info.valid_det_scores.append(det_score)
-
-            if reference_cache is not None:
-                reference_cache.save(
-                    reference_id=reference_id,
-                    image_path=resolved,
-                    embedding=embedding,
-                    det_score=det_score,
-                )
-
-        total_images = len(resolved_paths)
-        if embeddings:
-            matrix = np.stack(embeddings, axis=0).astype(np.float32)
-            info.embedding_matrix = matrix
-            info.embedding_norms = np.linalg.norm(matrix, axis=1).astype(np.float32)
-            info.status = "OK"
-        elif total_images == 0:
-            info.status = "NO_REFERENCE_IMAGES"
-            info.error_message = "no reference images found for this reference_id"
-        else:
-            info.status = "REFERENCE_INVALID"
-            info.error_message = (
-                "no valid embedding from reference images "
-                f"(total={total_images}, read_error={read_error_count}, "
-                f"no_face={no_face_count}, no_embedding={no_embedding_count})"
-            )
-            if read_error_count == total_images:
-                info.status = "IMAGE_READ_ERROR"
-            elif read_error_count + no_face_count == total_images:
-                info.status = "NO_FACE"
-            elif read_error_count + no_face_count + no_embedding_count == total_images:
-                info.status = "NO_EMBEDDING"
-
         result[reference_id] = info
 
     ok_count = sum(1 for item in result.values() if item.status == "OK")
@@ -1847,11 +1779,427 @@ def load_reference_embeddings(
     return result
 
 
+def build_reference_info_with_app(
+    app: FaceAnalysis,
+    reference_id: str,
+    raw_paths: Sequence[str],
+    base_dir: Path,
+    detect_passes: Sequence[DetectPass],
+    args: argparse.Namespace,
+    reference_cache: Optional[ReferenceEmbeddingCache] = None,
+) -> ReferenceInfo:
+    resolved_paths = [str(resolve_path(path_text, base_dir)) for path_text in raw_paths]
+    info = ReferenceInfo(
+        reference_id=reference_id,
+        raw_paths=list(raw_paths),
+        resolved_paths=resolved_paths,
+        valid_image_paths=[],
+        valid_det_scores=[],
+        embedding_matrix=None,
+        embedding_norms=None,
+        status="ERROR",
+        error_message="",
+    )
+
+    embeddings: List[np.ndarray] = []
+    read_error_count = 0
+    no_face_count = 0
+    no_embedding_count = 0
+
+    for resolved in resolved_paths:
+        if reference_cache is not None:
+            cached = reference_cache.load(reference_id, resolved)
+            if cached is not None:
+                cached_embedding, cached_det_score = cached
+                embeddings.append(cached_embedding.astype(np.float32))
+                info.valid_image_paths.append(resolved)
+                info.valid_det_scores.append(float(cached_det_score))
+                continue
+
+        image = cv2.imread(resolved)
+        if image is None:
+            read_error_count += 1
+            continue
+
+        faces = detect_reference_faces_with_fallback(
+            app=app,
+            image_bgr=image,
+            detect_passes=detect_passes,
+            args=args,
+        )
+        if not faces:
+            no_face_count += 1
+            continue
+
+        best_face = max(
+            faces,
+            key=lambda face: float(getattr(face, "det_score", 0.0) or 0.0),
+        )
+        embedding = getattr(best_face, "embedding", None)
+        if embedding is None:
+            no_embedding_count += 1
+            continue
+
+        embeddings.append(embedding.astype(np.float32))
+        info.valid_image_paths.append(resolved)
+        det_score = float(getattr(best_face, "det_score", 0.0) or 0.0)
+        info.valid_det_scores.append(det_score)
+
+        if reference_cache is not None:
+            reference_cache.save(
+                reference_id=reference_id,
+                image_path=resolved,
+                embedding=embedding,
+                det_score=det_score,
+            )
+
+    total_images = len(resolved_paths)
+    if embeddings:
+        matrix = np.stack(embeddings, axis=0).astype(np.float32)
+        info.embedding_matrix = matrix
+        info.embedding_norms = np.linalg.norm(matrix, axis=1).astype(np.float32)
+        info.status = "OK"
+    elif total_images == 0:
+        info.status = "NO_REFERENCE_IMAGES"
+        info.error_message = "no reference images found for this reference_id"
+    else:
+        info.status = "REFERENCE_INVALID"
+        info.error_message = (
+            "no valid embedding from reference images "
+            f"(total={total_images}, read_error={read_error_count}, "
+            f"no_face={no_face_count}, no_embedding={no_embedding_count})"
+        )
+        if read_error_count == total_images:
+            info.status = "IMAGE_READ_ERROR"
+        elif read_error_count + no_face_count == total_images:
+            info.status = "NO_FACE"
+        elif read_error_count + no_face_count + no_embedding_count == total_images:
+            info.status = "NO_EMBEDDING"
+
+    return info
+
+
+def run_reference_embed_stage(
+    args: argparse.Namespace,
+    references: Dict[str, List[str]],
+    base_dir: Path,
+    detect_passes: Sequence[DetectPass],
+    reference_cache: Optional[ReferenceEmbeddingCache],
+) -> Tuple[Dict[str, ReferenceInfo], dict]:
+    total_refs = len(references)
+    total_images = sum(len(paths) for paths in references.values())
+
+    stats = {
+        "references_total": total_refs,
+        "references_processed": 0,
+        "references_ok": 0,
+        "references_failed": 0,
+        "reference_images_total": total_images,
+        "reference_images_scanned": 0,
+        "reference_images_ready": 0,
+        "worker_count": 0,
+        "worker_init_failures": 0,
+        "providers_available": [],
+        "gpu_requested": list(args.gpu_device_ids_list),
+        "gpu_usable": [],
+        "gpu_skipped": [],
+        "gpu_worker_assignments": {},
+        "gpu_worker_processed_refs": {},
+        "gpu_worker_processed_images": {},
+        "status_counts": defaultdict(int),
+    }
+
+    if total_refs <= 0:
+        stats["elapsed_seconds"] = 0.0
+        stats["references_per_second"] = 0.0
+        stats["images_per_second"] = 0.0
+        stats["status_counts"] = {}
+        return {}, stats
+
+    available = [str(item) for item in ort.get_available_providers()]
+    stats["providers_available"] = available
+    cuda_available = "CUDAExecutionProvider" in available
+    requested_devices = list(dict.fromkeys(args.gpu_device_ids_list))
+
+    worker_devices: List[Optional[int]] = []
+    skipped_devices: List[str] = []
+    if cuda_available and requested_devices:
+        for device_id in requested_devices:
+            try:
+                probe_app = init_model(
+                    model_pack=args.model_pack,
+                    model_root=args.model_root,
+                    first_det_size=detect_passes[0].input_size,
+                    det_thresh=args.det_thresh,
+                    cuda_device_id=int(device_id),
+                    allow_cpu_fallback=False,
+                )
+                active_providers = get_active_providers(probe_app)
+                if "CUDAExecutionProvider" not in active_providers:
+                    raise RuntimeError(f"CUDA not active, providers={active_providers}")
+                worker_devices.append(int(device_id))
+            except Exception as exc:
+                reason = f"gpu:{device_id} init failed: {exc}"
+                skipped_devices.append(reason)
+                print(f"[warn] skip gpu:{device_id} for ref stage (init failed): {exc}")
+        if not worker_devices:
+            print("[warn] no usable GPU device found for ref stage, fallback to CPU worker")
+            worker_devices = [None]
+    else:
+        if not cuda_available:
+            print("[warn] CUDAExecutionProvider unavailable for ref stage, fallback to CPU worker")
+        worker_devices = [None]
+
+    stats["gpu_usable"] = [int(item) for item in worker_devices if item is not None]
+    stats["gpu_skipped"] = skipped_devices
+
+    ref_items = sorted(references.items(), key=lambda item: item[0])
+    assignments: List[Tuple[Optional[int], List[Tuple[str, List[str]]]]] = [
+        (device_id, []) for device_id in worker_devices
+    ]
+    if args.gpu_task_split == "post-hash":
+        for reference_id, raw_paths in ref_items:
+            index = stable_post_bucket(reference_id, len(assignments))
+            assignments[index][1].append((reference_id, raw_paths))
+    else:
+        for index, item in enumerate(ref_items):
+            assignments[index % len(assignments)][1].append(item)
+
+    assignment_info: Dict[str, int] = {}
+    for device_id, shard in assignments:
+        label = "cpu" if device_id is None else f"gpu:{device_id}"
+        assignment_info[label] = len(shard)
+    stats["gpu_worker_assignments"] = assignment_info
+
+    print(f"Reference stage providers: {available}")
+    print(f"Reference stage requested GPUs: {requested_devices}")
+    print(f"Reference stage usable GPUs: {stats['gpu_usable']}")
+    print(f"Reference stage device split ({args.gpu_task_split}): {assignment_info}")
+
+    result: Dict[str, ReferenceInfo] = {}
+
+    def record_result(reference_id: str, info: ReferenceInfo, device_label: str) -> None:
+        if reference_id in result:
+            return
+        result[reference_id] = info
+        stats["references_processed"] += 1
+        stats["reference_images_scanned"] += int(info.image_count)
+        stats["reference_images_ready"] += int(info.valid_count)
+
+        status = str(info.status or "UNKNOWN")
+        stats["status_counts"][status] += 1
+        if status == "OK":
+            stats["references_ok"] += 1
+        else:
+            stats["references_failed"] += 1
+
+        ref_counter: Dict[str, int] = stats["gpu_worker_processed_refs"]
+        image_counter: Dict[str, int] = stats["gpu_worker_processed_images"]
+        ref_counter[device_label] = int(ref_counter.get(device_label, 0)) + 1
+        image_counter[device_label] = int(image_counter.get(device_label, 0)) + int(info.image_count)
+
+    def reference_worker_loop(
+        worker_id: int,
+        device_id: Optional[int],
+        shard_items: Sequence[Tuple[str, List[str]]],
+        result_queue: "queue.Queue[dict]",
+    ) -> None:
+        device_label = "cpu" if device_id is None else f"gpu:{device_id}"
+        try:
+            app = init_model(
+                model_pack=args.model_pack,
+                model_root=args.model_root,
+                first_det_size=detect_passes[0].input_size,
+                det_thresh=args.det_thresh,
+                cuda_device_id=device_id,
+                allow_cpu_fallback=True,
+            )
+            if device_id is not None:
+                active_providers = get_active_providers(app)
+                if "CUDAExecutionProvider" not in active_providers:
+                    raise RuntimeError(
+                        f"CUDA not active on gpu:{device_id}, providers={active_providers}"
+                    )
+        except Exception as exc:
+            error_message = f"worker init failed on {device_label}: {exc}"
+            result_queue.put(
+                {
+                    "kind": "worker_init_failed",
+                    "worker_id": worker_id,
+                    "device": device_label,
+                    "error": error_message,
+                }
+            )
+            for reference_id, raw_paths in shard_items:
+                info = build_unloaded_reference_info(
+                    reference_id=reference_id,
+                    raw_paths=raw_paths,
+                    base_dir=base_dir,
+                    reason=error_message,
+                    status="WORKER_INIT_ERROR",
+                )
+                result_queue.put(
+                    {
+                        "kind": "result",
+                        "worker_id": worker_id,
+                        "device": device_label,
+                        "reference_id": reference_id,
+                        "info": info,
+                    }
+                )
+            result_queue.put(
+                {
+                    "kind": "worker_done",
+                    "worker_id": worker_id,
+                    "device": device_label,
+                }
+            )
+            return
+
+        for shard_idx, (reference_id, raw_paths) in enumerate(shard_items, 1):
+            try:
+                info = build_reference_info_with_app(
+                    app=app,
+                    reference_id=reference_id,
+                    raw_paths=raw_paths,
+                    base_dir=base_dir,
+                    detect_passes=detect_passes,
+                    args=args,
+                    reference_cache=reference_cache,
+                )
+            except Exception as exc:
+                info = build_unloaded_reference_info(
+                    reference_id=reference_id,
+                    raw_paths=raw_paths,
+                    base_dir=base_dir,
+                    reason=f"reference task error: {exc}",
+                    status="REFERENCE_TASK_ERROR",
+                )
+            result_queue.put(
+                {
+                    "kind": "result",
+                    "worker_id": worker_id,
+                    "device": device_label,
+                    "reference_id": reference_id,
+                    "info": info,
+                }
+            )
+            if shard_idx % 100 == 0:
+                print(
+                    f"[ref-progress-worker] worker={worker_id} device={device_label} "
+                    f"processed={shard_idx}/{len(shard_items)}"
+                )
+
+        result_queue.put(
+            {
+                "kind": "worker_done",
+                "worker_id": worker_id,
+                "device": device_label,
+            }
+        )
+
+    start = time.time()
+    result_queue: "queue.Queue[dict]" = queue.Queue(maxsize=max(64, int(args.gpu_result_queue_size)))
+    workers: List[threading.Thread] = []
+
+    for worker_id, (device_id, shard_items) in enumerate(assignments):
+        if not shard_items:
+            continue
+        thread = threading.Thread(
+            target=reference_worker_loop,
+            args=(worker_id, device_id, shard_items, result_queue),
+            daemon=True,
+            name=f"ref-worker-{worker_id}",
+        )
+        thread.start()
+        workers.append(thread)
+
+    stats["worker_count"] = len(workers)
+    remaining_workers = len(workers)
+    ref_log_every = max(100, int(args.log_every_images)) if args.log_every_images > 0 else 0
+
+    try:
+        while remaining_workers > 0:
+            try:
+                message = result_queue.get(timeout=5)
+            except queue.Empty:
+                alive_workers = sum(1 for worker in workers if worker.is_alive())
+                if alive_workers == 0:
+                    break
+                continue
+
+            kind = message.get("kind")
+            if kind == "worker_done":
+                remaining_workers -= 1
+                continue
+
+            if kind == "worker_init_failed":
+                stats["worker_init_failures"] += 1
+                error_text = str(message.get("error") or "worker init failed")
+                skipped_devices.append(error_text)
+                continue
+
+            if kind != "result":
+                continue
+
+            info = message.get("info")
+            reference_id = str(message.get("reference_id") or "")
+            device_label = str(message.get("device") or "unknown")
+            if not reference_id or not isinstance(info, ReferenceInfo):
+                continue
+
+            record_result(reference_id, info, device_label)
+
+            if ref_log_every > 0 and stats["references_processed"] % ref_log_every == 0:
+                elapsed = time.time() - start
+                ref_speed = stats["references_processed"] / max(elapsed, 1e-6)
+                img_speed = stats["reference_images_scanned"] / max(elapsed, 1e-6)
+                remaining = max(total_refs - stats["references_processed"], 0)
+                eta_seconds = remaining / max(ref_speed, 0.01)
+                eta_str = (
+                    f"{eta_seconds/60:.1f}min" if eta_seconds < 3600 else f"{eta_seconds/3600:.1f}h"
+                )
+                print(
+                    f"[ref-progress] {stats['references_processed']}/{total_refs} "
+                    f"ok={stats['references_ok']} fail={stats['references_failed']} "
+                    f"ref_speed={ref_speed:.2f} ref/s img_speed={img_speed:.2f} img/s "
+                    f"ETA={eta_str}"
+                )
+    finally:
+        for worker in workers:
+            worker.join(timeout=2)
+
+    missing_reference_ids = sorted(set(references.keys()) - set(result.keys()))
+    if missing_reference_ids:
+        print(
+            f"[warn] ref stage missing {len(missing_reference_ids)} references from workers; "
+            "marking as WORKER_RUNTIME_ERROR"
+        )
+        for reference_id in missing_reference_ids:
+            info = build_unloaded_reference_info(
+                reference_id=reference_id,
+                raw_paths=references.get(reference_id, []),
+                base_dir=base_dir,
+                reason="worker terminated before returning result",
+                status="WORKER_RUNTIME_ERROR",
+            )
+            record_result(reference_id, info, "system")
+
+    elapsed = time.time() - start
+    stats["elapsed_seconds"] = elapsed
+    stats["references_per_second"] = stats["references_processed"] / max(elapsed, 1e-6)
+    stats["images_per_second"] = stats["reference_images_scanned"] / max(elapsed, 1e-6)
+    stats["status_counts"] = dict(stats["status_counts"])
+    stats["gpu_skipped"] = skipped_devices
+    return result, stats
+
+
 def build_unloaded_reference_info(
     reference_id: str,
     raw_paths: Sequence[str],
     base_dir: Path,
     reason: str,
+    status: str = "NOT_LOADED",
 ) -> ReferenceInfo:
     resolved_paths = [str(resolve_path(path_text, base_dir)) for path_text in raw_paths]
     return ReferenceInfo(
@@ -1862,7 +2210,7 @@ def build_unloaded_reference_info(
         valid_det_scores=[],
         embedding_matrix=None,
         embedding_norms=None,
-        status="NOT_LOADED",
+        status=status,
         error_message=reason,
     )
 
@@ -2176,6 +2524,244 @@ def compare_reference_with_cached_faces(
         row["error_message"] = "no valid face rows could be materialized"
         return [row]
     return rows
+
+
+def sanitize_relative_output_path(path_text: str) -> Path:
+    normalized = str(path_text or "").replace("\\", "/").strip()
+    if len(normalized) >= 2 and normalized[1] == ":":
+        normalized = normalized[2:]
+    normalized = normalized.lstrip("/")
+
+    parts: List[str] = []
+    for part in normalized.split("/"):
+        token = part.strip()
+        if not token or token in {".", ".."}:
+            continue
+        token = token.replace(":", "_")
+        parts.append(token)
+
+    if not parts:
+        return Path("unknown.jpg")
+    return Path(*parts)
+
+
+def build_annotated_image_output_path(
+    annotated_run_dir: Path,
+    base_dir: Path,
+    post_id: str,
+    image_id: str,
+    image_path: str,
+) -> Path:
+    resolved = resolve_path(image_path, base_dir)
+
+    relative_candidate: Optional[str] = None
+    try:
+        relative_candidate = str(resolved.relative_to(base_dir))
+    except Exception:
+        original = clean_optional_text(image_path)
+        if original and not Path(original).is_absolute():
+            relative_candidate = original
+
+    if not relative_candidate:
+        relative_candidate = f"{post_id}/{image_id}"
+
+    relative_path = sanitize_relative_output_path(relative_candidate)
+    if relative_path.suffix.lower() not in IMAGE_EXTS:
+        relative_path = relative_path.with_suffix(".jpg")
+    return annotated_run_dir / relative_path
+
+
+def get_decision_draw_color(decision: str) -> Tuple[int, int, int]:
+    mapping: Dict[str, Tuple[int, int, int]] = {
+        "MATCH": (40, 200, 40),
+        "MAYBE": (0, 215, 255),
+        "NO_MATCH": (60, 60, 230),
+        "NO_FACE": (200, 200, 40),
+        "NO_EMBEDDING": (180, 120, 255),
+    }
+    return mapping.get(decision, (200, 200, 200))
+
+
+def draw_outlined_text(
+    image: np.ndarray,
+    text: str,
+    origin: Tuple[int, int],
+    color: Tuple[int, int, int],
+    font_scale: float = 0.45,
+    thickness: int = 1,
+) -> None:
+    cv2.putText(
+        image,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        (0, 0, 0),
+        thickness + 2,
+        cv2.LINE_AA,
+    )
+    cv2.putText(
+        image,
+        text,
+        origin,
+        cv2.FONT_HERSHEY_SIMPLEX,
+        font_scale,
+        color,
+        thickness,
+        cv2.LINE_AA,
+    )
+
+
+def write_annotated_match_image(
+    annotated_run_dir: Path,
+    base_dir: Path,
+    post_id: str,
+    image_id: str,
+    image_path: str,
+    image_status: str,
+    face_rows: Sequence[dict],
+    result_rows: Sequence[dict],
+) -> Tuple[bool, Optional[str], Optional[str]]:
+    resolved = resolve_path(image_path, base_dir)
+    image = cv2.imread(str(resolved))
+    if image is None:
+        return False, None, f"cannot read image for annotation: {resolved}"
+
+    best_rows_by_face: Dict[int, dict] = {}
+    for row in result_rows:
+        selected_face_index = row.get("selected_face_index")
+        similarity = row.get("similarity")
+        if selected_face_index is None or similarity is None:
+            continue
+        try:
+            face_idx = int(selected_face_index)
+            sim = float(similarity)
+        except Exception:
+            continue
+
+        current = best_rows_by_face.get(face_idx)
+        if current is None:
+            best_rows_by_face[face_idx] = row
+            continue
+
+        current_similarity = current.get("similarity")
+        try:
+            current_value = float(current_similarity) if current_similarity is not None else -1.0
+        except Exception:
+            current_value = -1.0
+        if sim > current_value:
+            best_rows_by_face[face_idx] = row
+
+    decision_counts: Dict[str, int] = defaultdict(int)
+    for row in result_rows:
+        decision = str(row.get("decision") or "UNKNOWN")
+        decision_counts[decision] += 1
+
+    image_height, image_width = image.shape[:2]
+    def face_sort_key(row: dict) -> int:
+        value = row.get("selected_face_index")
+        if value is None:
+            return -1
+        try:
+            return int(value)
+        except Exception:
+            return -1
+
+    sorted_faces = sorted(face_rows, key=face_sort_key)
+
+    for face_row in sorted_faces:
+        selected_face_index = face_row.get("selected_face_index")
+        if selected_face_index is None:
+            continue
+        try:
+            face_idx = int(selected_face_index)
+        except Exception:
+            continue
+
+        bbox_values = [
+            face_row.get("bbox_x1"),
+            face_row.get("bbox_y1"),
+            face_row.get("bbox_x2"),
+            face_row.get("bbox_y2"),
+        ]
+        if any(value is None for value in bbox_values):
+            continue
+
+        bbox = np.asarray(bbox_values, dtype=np.float32)
+        if np.any(np.isnan(bbox)):
+            continue
+
+        x1 = int(np.clip(round(float(bbox[0])), 0, max(image_width - 1, 0)))
+        y1 = int(np.clip(round(float(bbox[1])), 0, max(image_height - 1, 0)))
+        x2 = int(np.clip(round(float(bbox[2])), 0, max(image_width - 1, 0)))
+        y2 = int(np.clip(round(float(bbox[3])), 0, max(image_height - 1, 0)))
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        best_row = best_rows_by_face.get(face_idx)
+        if best_row is not None:
+            decision = str(best_row.get("decision") or "UNKNOWN")
+            similarity = best_row.get("similarity")
+            reference_id = str(best_row.get("reference_id") or "")
+            if len(reference_id) > 24:
+                reference_id = reference_id[:21] + "..."
+            label = f"f{face_idx} {decision}"
+            if similarity is not None:
+                try:
+                    label += f" s={float(similarity):.3f}"
+                except Exception:
+                    pass
+            if reference_id:
+                label += f" r={reference_id}"
+            color = get_decision_draw_color(decision)
+        else:
+            det_score = face_row.get("det_score")
+            label = f"f{face_idx} DET"
+            if det_score is not None:
+                try:
+                    label += f" d={float(det_score):.3f}"
+                except Exception:
+                    pass
+            color = (220, 180, 60)
+
+        cv2.rectangle(image, (x1, y1), (x2, y2), color, 2)
+        text_y = y1 - 6 if y1 >= 20 else min(y2 + 16, image_height - 4)
+        draw_outlined_text(image, label, (x1 + 2, text_y), color)
+
+    summary_lines = [
+        f"post={post_id} image={image_id}",
+        f"status={image_status} faces={len(face_rows)} rows={len(result_rows)}",
+    ]
+    if decision_counts:
+        ordered_counts = ", ".join(
+            f"{key}:{decision_counts[key]}" for key in sorted(decision_counts.keys())
+        )
+        summary_lines.append(ordered_counts)
+
+    text_y = 20
+    for line in summary_lines:
+        draw_outlined_text(image, line, (10, text_y), (255, 255, 255), font_scale=0.5)
+        text_y += 18
+
+    output_path = build_annotated_image_output_path(
+        annotated_run_dir=annotated_run_dir,
+        base_dir=base_dir,
+        post_id=post_id,
+        image_id=image_id,
+        image_path=image_path,
+    )
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    written = cv2.imwrite(str(output_path), image)
+    if not written and output_path.suffix.lower() != ".jpg":
+        fallback_path = output_path.with_suffix(".jpg")
+        written = cv2.imwrite(str(fallback_path), image)
+        if written:
+            output_path = fallback_path
+
+    if not written:
+        return False, None, f"cv2.imwrite failed: {output_path}"
+    return True, str(output_path), None
 
 
 # -----------------------------------------------------------------------------
@@ -2683,6 +3269,7 @@ def run_match_stage(
     post_to_refs: Dict[str, List[str]],
     post_images: Dict[str, List[Tuple[str, str]]],
     cache_input_root: Path,
+    annotated_output_dir: Optional[Path] = None,
 ) -> dict:
     stage = "match"
     recovered = state.recover_stale_running(stage, args.stale_running_seconds)
@@ -2710,6 +3297,9 @@ def run_match_stage(
         "pairs_without_images": 0,
         "post_no_images_rows_emitted": 0,
         "decision_counts": defaultdict(int),
+        "annotated_images_enabled": bool(annotated_output_dir is not None),
+        "annotated_images_written": 0,
+        "annotated_images_failed": 0,
     }
 
     start = time.time()
@@ -2732,6 +3322,43 @@ def run_match_stage(
         )
         unloaded_reference_cache[reference_id] = unloaded
         return unloaded
+
+    def maybe_emit_annotated_image(
+        post_id: str,
+        image_id: str,
+        image_path: str,
+        image_status: str,
+        face_rows: Sequence[dict],
+        result_rows: Sequence[dict],
+    ) -> None:
+        if annotated_output_dir is None:
+            return
+
+        try:
+            success, _, error_message = write_annotated_match_image(
+                annotated_run_dir=annotated_output_dir,
+                base_dir=base_dir,
+                post_id=post_id,
+                image_id=image_id,
+                image_path=image_path,
+                image_status=image_status,
+                face_rows=face_rows,
+                result_rows=result_rows,
+            )
+        except Exception as exc:
+            success = False
+            error_message = str(exc)
+
+        if success:
+            stats["annotated_images_written"] += 1
+            return
+
+        stats["annotated_images_failed"] += 1
+        if stats["annotated_images_failed"] <= 3:
+            print(
+                f"[warn] failed to write annotated image for {post_id}::{image_id}: "
+                f"{error_message}"
+            )
 
     posts = sorted(post_to_refs.keys())
     posts_by_bucket: Dict[int, List[str]] = defaultdict(list)
@@ -2816,6 +3443,7 @@ def run_match_stage(
 
                     try:
                         if cache_item is None:
+                            cache_miss_rows: List[dict] = []
                             for ref_id in refs:
                                 reference = get_reference_info(ref_id)
                                 row = make_result_base_row(
@@ -2835,9 +3463,22 @@ def run_match_stage(
                                 row["decision"] = "CACHE_MISS"
                                 row["error_code"] = "CACHE_MISS"
                                 row["error_message"] = "cache row not found for image task"
+                                cache_miss_rows.append(row)
+
+                            for row in cache_miss_rows:
                                 result_sink.write_row(row)
                                 stats["rows_written"] += 1
                                 stats["decision_counts"][row["decision"]] += 1
+
+                            maybe_emit_annotated_image(
+                                post_id=post_id,
+                                image_id=image_id,
+                                image_path=resolved,
+                                image_status="CACHE_MISS",
+                                face_rows=[],
+                                result_rows=cache_miss_rows,
+                            )
+
                             state.mark_done(stage, task_key)
                             stats["tasks_processed"] += 1
                             continue
@@ -2924,6 +3565,15 @@ def run_match_stage(
                             result_sink.write_row(row)
                             stats["rows_written"] += 1
                             stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
+
+                        maybe_emit_annotated_image(
+                            post_id=post_id,
+                            image_id=image_id,
+                            image_path=image_path,
+                            image_status=image_status,
+                            face_rows=face_rows,
+                            result_rows=all_rows,
+                        )
 
                         state.mark_done(stage, task_key)
                         stats["tasks_processed"] += 1
@@ -3054,6 +3704,10 @@ def compute_stage_keys(
         "suspect_threshold": args.suspect_threshold,
         "emit_all_faces": args.emit_all_faces,
         "emit_post_no_images_rows": args.emit_post_no_images_rows,
+        "emit_annotated_images": args.emit_annotated_images,
+        "annotated_image_root": str(resolve_path(args.annotated_image_root, base_dir))
+        if args.emit_annotated_images and args.annotated_image_root
+        else None,
         "cache_bucket_count": args.cache_bucket_count,
     }
     return {
@@ -3162,6 +3816,7 @@ def normalize_args(args: argparse.Namespace) -> None:
 
     args.output_root = clean_optional_text(args.output_root)
     args.cache_root = clean_optional_text(args.cache_root)
+    args.annotated_image_root = clean_optional_text(args.annotated_image_root)
     args.cache_input_root = clean_optional_text(args.cache_input_root)
     args.output_meta_json = clean_optional_text(args.output_meta_json)
 
@@ -3229,6 +3884,9 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if not args.cache_root:
         raise ValueError("cache-root is required")
+
+    if args.emit_annotated_images and not args.annotated_image_root:
+        raise ValueError("annotated-image-root is required when emit-annotated-images is enabled")
 
     if not args.state_db:
         raise ValueError("state-db is required")
@@ -3327,6 +3985,13 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--output-root", default=cfg_output["result_root"])
     parser.add_argument("--cache-root", default=cfg_output["cache_root"])
+    parser.add_argument(
+        "--emit-annotated-images",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_output["emit_annotated_images"],
+        help="Write annotated match images to annotated-image-root",
+    )
+    parser.add_argument("--annotated-image-root", default=cfg_output["annotated_image_root"])
     parser.add_argument("--reference-cache-root", default=cfg_output["reference_cache_root"])
     parser.add_argument("--cache-input-root", default=cfg_output["cache_input_root"])
     parser.add_argument("--output-meta-json", default=cfg_output["meta_json"])
@@ -3478,6 +4143,8 @@ def build_meta(
             "suspect_threshold": args.suspect_threshold,
             "emit_all_faces": args.emit_all_faces,
             "emit_post_no_images_rows": args.emit_post_no_images_rows,
+            "emit_annotated_images": args.emit_annotated_images,
+            "annotated_image_root": args.annotated_image_root,
             "resume": args.resume,
             "strict_stage_key": args.strict_stage_key,
             "reference_scope": args.reference_scope,
@@ -3597,6 +4264,17 @@ def main() -> None:
     stage_keys = compute_stage_keys(args, base_dir, input_key)
     run_ctx = init_or_resume_run_context(args, state, base_dir, input_key)
 
+    annotated_run_dir: Optional[Path] = None
+    if args.emit_annotated_images:
+        annotated_root = resolve_path(args.annotated_image_root, base_dir)
+        annotated_run_dir = annotated_root / run_ctx.run_date / run_ctx.run_label
+        annotated_run_dir.mkdir(parents=True, exist_ok=True)
+        if args.run_mode == "cache-post-faces":
+            print(
+                "[warn] emit-annotated-images is enabled but run-mode=cache-post-faces "
+                "does not produce match result overlays"
+            )
+
     print("=" * 80)
     print("Batch Face Match")
     print("=" * 80)
@@ -3608,6 +4286,8 @@ def main() -> None:
     print(f"Run date: {run_ctx.run_date}")
     print(f"Result output: {run_ctx.result_run_dir}")
     print(f"Cache output: {run_ctx.cache_run_dir}")
+    if annotated_run_dir is not None:
+        print(f"Annotated output: {annotated_run_dir}")
     if args.references_manifest_parquet:
         print(f"References source: manifest ({args.references_manifest_parquet})")
     else:
@@ -3643,6 +4323,7 @@ def main() -> None:
 
     reference_infos: Dict[str, ReferenceInfo] = {}
     reference_cache_stats: Dict[str, int] = {}
+    reference_embed_stats: Optional[dict] = None
     if args.run_mode in {"full", "match-from-cache"}:
         prepare_stage_resume(
             args=args,
@@ -3650,11 +4331,6 @@ def main() -> None:
             stage="ref_embed",
             stage_key=stage_keys["ref_embed"],
         )
-
-        available = ort.get_available_providers()
-        ref_device = None
-        if "CUDAExecutionProvider" in available and args.gpu_device_ids_list:
-            ref_device = int(args.gpu_device_ids_list[0])
 
         reference_profile_signature = build_reference_profile_signature(
             args=args,
@@ -3668,26 +4344,39 @@ def main() -> None:
         )
 
         if references_for_embedding:
-            app = init_model(
-                model_pack=args.model_pack,
-                model_root=args.model_root,
-                first_det_size=det_sizes[0],
-                det_thresh=args.det_thresh,
-                cuda_device_id=ref_device,
-                allow_cpu_fallback=True,
-            )
-            reference_infos = load_reference_embeddings(
-                app=app,
+            reference_infos, reference_embed_stats = run_reference_embed_stage(
+                args=args,
                 references=references_for_embedding,
                 base_dir=base_dir,
                 detect_passes=detect_passes,
-                args=args,
                 reference_cache=reference_cache,
             )
         else:
             print("[warn] No references selected for embedding in current scope")
+            reference_embed_stats = {
+                "references_total": 0,
+                "references_processed": 0,
+                "references_ok": 0,
+                "references_failed": 0,
+                "reference_images_total": 0,
+                "reference_images_scanned": 0,
+                "reference_images_ready": 0,
+                "worker_count": 0,
+                "worker_init_failures": 0,
+                "providers_available": [str(item) for item in ort.get_available_providers()],
+                "gpu_requested": list(args.gpu_device_ids_list),
+                "gpu_usable": [],
+                "gpu_skipped": [],
+                "gpu_worker_assignments": {},
+                "gpu_worker_processed_refs": {},
+                "gpu_worker_processed_images": {},
+                "status_counts": {},
+                "elapsed_seconds": 0.0,
+                "references_per_second": 0.0,
+                "images_per_second": 0.0,
+            }
 
-        reference_cache_stats = dict(reference_cache.stats)
+        reference_cache_stats = reference_cache.snapshot_stats()
         if args.reference_cache:
             print(
                 "Reference cache stats: "
@@ -3695,9 +4384,20 @@ def main() -> None:
                 f"misses={reference_cache_stats.get('misses', 0)} "
                 f"writes={reference_cache_stats.get('writes', 0)}"
             )
+        if reference_embed_stats is not None:
+            reference_embed_stats["reference_cache"] = dict(reference_cache_stats)
 
         ok_references = sum(1 for item in reference_infos.values() if item.status == "OK")
         ready_reference_images = sum(item.valid_count for item in reference_infos.values())
+        if reference_embed_stats is not None:
+            print(
+                "ref_embed done: "
+                f"refs={reference_embed_stats.get('references_processed', 0)} "
+                f"images={reference_embed_stats.get('reference_images_scanned', 0)} "
+                f"ref_speed={reference_embed_stats.get('references_per_second', 0.0):.2f} ref/s "
+                f"img_speed={reference_embed_stats.get('images_per_second', 0.0):.2f} img/s"
+            )
+            print(f"Ref status counts: {reference_embed_stats.get('status_counts', {})}")
         print(
             f"Reference embeddings ready (people): "
             f"{ok_references}/{len(references_for_embedding)}"
@@ -3719,6 +4419,7 @@ def main() -> None:
         "pairs_total": pair_count,
         "tasks_total": len(image_tasks),
         "reference_cache": reference_cache_stats,
+        "ref_embed": reference_embed_stats,
         "cache": None,
         "match": None,
     }
@@ -3785,6 +4486,7 @@ def main() -> None:
                 post_to_refs=post_to_refs,
                 post_images=post_images,
                 cache_input_root=cache_input_root,
+                annotated_output_dir=annotated_run_dir,
             )
             stats["match"] = match_stats
             print(
@@ -3793,6 +4495,12 @@ def main() -> None:
                 f"speed={match_stats['images_per_second']:.2f} img/s"
             )
             print(f"Decision counts: {match_stats['decision_counts']}")
+            if match_stats.get("annotated_images_enabled"):
+                print(
+                    "Annotated images: "
+                    f"written={match_stats.get('annotated_images_written', 0)} "
+                    f"failed={match_stats.get('annotated_images_failed', 0)}"
+                )
             print(f"[DEBUG] Match stage stats: {match_stats['task_state_counts']}")
     finally:
         state.close()
@@ -3803,6 +4511,8 @@ def main() -> None:
         print(f"Cache output: {run_ctx.cache_run_dir}")
     if stats.get("match"):
         print(f"Result output: {run_ctx.result_run_dir}")
+        if annotated_run_dir is not None:
+            print(f"Annotated output: {annotated_run_dir}")
     print("-" * 80)
 
     if args.output_meta_json:
@@ -3832,6 +4542,9 @@ def main() -> None:
             "cache_input_root": str(resolve_path(args.cache_input_root, base_dir))
             if args.cache_input_root
             else run_ctx.cache_run_dir,
+            "annotated_image_run_dir": str(annotated_run_dir)
+            if annotated_run_dir is not None
+            else None,
         },
         stats=stats,
     )
