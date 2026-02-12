@@ -69,16 +69,16 @@ CONFIG = {
         # 2) Fallback mixed mode: use references_root / references_csv / reference_image
         "references_manifest_parquet": "input/ref_images_manifest.parquet",
         "references_csv": None,
-        "references_root": None,
-        "reference_image": None,
+        "references_root": "input/ref",
+        "reference_image": "input/test_post",
         "reference_id": None,
-        "pairs_csv": "input/pairs.csv",
+        "pairs_csv": "input/pairs_test.csv",
         # Post source strategy:
         # 1) Preferred large-scale mode: set post_images_manifest_parquet
         # 2) Fallback mode: use post_images_csv or posts_root
-        "post_images_manifest_parquet": "input/post_images_manifest.parquet",
+        "post_images_manifest_parquet": "input/test_post_images_manifest.parquet",
         "post_images_csv": None,
-        "posts_root": None,
+        "posts_root": "input/test_post",
         "path_base": ".",
     },
     "pipeline": {
@@ -113,6 +113,10 @@ CONFIG = {
         "max_open_cache_partitions": 16,
     },
     "io": {
+        "prefetch_workers": 64,
+        "prefetch_inflight": 256,
+        "match_workers": 64,
+        "gpu_device_ids": "0,1",
         "prefetch_workers": 48,
         "prefetch_inflight": 512,
         "match_workers": 48,
