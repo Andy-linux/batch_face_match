@@ -44,19 +44,19 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 CONFIG = {
     "inputs": {
         # Source parquet mapping table (required)
-        "links_parquet": "input/model_post_links.parquet",
+        "links_parquet": "/mnt/xianbeipstars/insightface/pornstars_post_links.parquet",
         # Optional for folder validation / manifest build
-        "ref_root": "input/ref_people",
-        "post_root": "input/post",
+        "ref_root": "/mnt/xianbeipstars/insightface/input/ref",
+        "post_root": "/mnt/xianbeipstars/insightface/input/test_post",
     },
     "outputs": {
         # Required
-        "pairs_csv": "input/pairs.csv",
+        "pairs_csv": "/mnt/xianbeipstars/insightface/input/pairs_test.csv",
         # Optional report
-        "report_json": "output/extract_report.json",
+        "report_json": "/mnt/xianbeipstars/insightface/output/extract_report_test.json",
         # Optional manifests for batch_face_match.py manifest mode
-        "ref_manifest_parquet": "input/ref_images_manifest.parquet",
-        "post_manifest_parquet": "input/post_images_manifest.parquet",
+        "ref_manifest_parquet": "/mnt/xianbeipstars/insightface/input/ref_images_manifest.parquet",
+        "post_manifest_parquet": "/mnt/xianbeipstars/insightface/input/test_post_images_manifest.parquet",
     },
     "columns": {
         "model_column": "model_name",
