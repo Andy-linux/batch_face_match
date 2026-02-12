@@ -8,6 +8,7 @@ Main use case:
 
 Output:
 - pairs CSV (person_id, post_id) for batch_face_match.py --pairs-csv
+- optional ref/post image manifest parquet files for path-indexed runs
 
 By default, the script validates folder existence/image availability, and writes
 deduplicated pairs via an on-disk SQLite key table (memory friendly).
@@ -27,12 +28,51 @@ import time
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+
+
+# -----------------------------------------------------------------------------
+# Config Zone
+# -----------------------------------------------------------------------------
+
+CONFIG = {
+    "inputs": {
+        # Source parquet mapping table (required)
+        "links_parquet": "input/model_post_links.parquet",
+        # Optional for folder validation / manifest build
+        "ref_root": "input/ref_people",
+        "post_root": "input/post",
+    },
+    "outputs": {
+        # Required
+        "pairs_csv": "input/pairs.csv",
+        # Optional report
+        "report_json": "output/extract_report.json",
+        # Optional manifests for batch_face_match.py manifest mode
+        "ref_manifest_parquet": "input/ref_images_manifest.parquet",
+        "post_manifest_parquet": "input/post_images_manifest.parquet",
+    },
+    "columns": {
+        "model_column": "model_name",
+        "post_column": "post_id",
+    },
+    "pipeline": {
+        "manifest_scope": "pair-targeted",  # pair-targeted | all-folders
+        "batch_size": 200_000,
+        "log_every_rows": 1_000_000,
+        "include_empty_folders": False,
+        "validate_folders": True,
+        "dedupe_pairs": True,
+        "recursive_scan": True,
+        "encoding": "utf-8",
+    },
+}
 
 
 @dataclass
@@ -57,87 +97,154 @@ class ExtractStats:
     output_rows: int = 0
 
 
+@dataclass
+class ManifestStats:
+    folder_candidates: int = 0
+    folders_scanned: int = 0
+    missing_folders: int = 0
+    image_rows: int = 0
+
+
 def parse_args() -> argparse.Namespace:
+    cfg_inputs = CONFIG["inputs"]
+    cfg_outputs = CONFIG["outputs"]
+    cfg_columns = CONFIG["columns"]
+    cfg_pipeline = CONFIG["pipeline"]
+
     parser = argparse.ArgumentParser(
         description="Extract person_id/post_id pairs from parquet mapping."
     )
     parser.add_argument(
         "--links-parquet",
-        required=True,
+        default=cfg_inputs["links_parquet"],
         help="Source parquet path, contains model_name and post_id columns",
     )
     parser.add_argument(
         "--ref-root",
-        default=None,
+        default=cfg_inputs["ref_root"],
         help="Reference root, folder name should match model_name/person_id",
     )
     parser.add_argument(
         "--post-root",
-        default=None,
+        default=cfg_inputs["post_root"],
         help="Post root, folder name should match post_id",
     )
     parser.add_argument(
         "--output-pairs-csv",
-        required=True,
+        default=cfg_outputs["pairs_csv"],
         help="Output CSV path, columns: person_id,post_id",
     )
     parser.add_argument(
         "--output-report-json",
-        default=None,
+        default=cfg_outputs["report_json"],
         help="Optional report json path",
     )
     parser.add_argument(
+        "--output-ref-manifest-parquet",
+        default=cfg_outputs["ref_manifest_parquet"],
+        help="Optional output parquet for reference images manifest",
+    )
+    parser.add_argument(
+        "--output-post-manifest-parquet",
+        default=cfg_outputs["post_manifest_parquet"],
+        help="Optional output parquet for post images manifest",
+    )
+    parser.add_argument(
+        "--manifest-scope",
+        choices=["pair-targeted", "all-folders"],
+        default=cfg_pipeline["manifest_scope"],
+        help=(
+            "Manifest scope: pair-targeted scans only ids appearing in valid rows; "
+            "all-folders scans all first-level folders"
+        ),
+    )
+    parser.add_argument(
         "--model-column",
-        default="model_name",
+        default=cfg_columns["model_column"],
         help="Model/person column name in parquet",
     )
     parser.add_argument(
         "--post-column",
-        default="post_id",
+        default=cfg_columns["post_column"],
         help="Post column name in parquet",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
-        default=200_000,
+        default=cfg_pipeline["batch_size"],
         help="Parquet iter batch size",
     )
     parser.add_argument(
         "--log-every-rows",
         type=int,
-        default=1_000_000,
+        default=cfg_pipeline["log_every_rows"],
         help="Progress log interval by source rows",
     )
     parser.add_argument(
         "--include-empty-folders",
         action=argparse.BooleanOptionalAction,
-        default=False,
+        default=cfg_pipeline["include_empty_folders"],
         help="If true, allow pairs even when folder exists but has zero image files",
     )
     parser.add_argument(
         "--validate-folders",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=cfg_pipeline["validate_folders"],
         help="Validate that ref/post folders exist (and image count rules pass)",
     )
     parser.add_argument(
         "--dedupe-pairs",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=cfg_pipeline["dedupe_pairs"],
         help="Dedupe by (person_id,post_id). Use --no-dedupe-pairs to export all rows",
     )
     parser.add_argument(
         "--recursive-scan",
         action=argparse.BooleanOptionalAction,
-        default=True,
+        default=cfg_pipeline["recursive_scan"],
         help="Scan images recursively under each model/post folder",
     )
     parser.add_argument(
         "--encoding",
-        default="utf-8",
+        default=cfg_pipeline["encoding"],
         help="Output CSV encoding",
     )
     return parser.parse_args()
+
+
+def clean_optional_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lower() == "none":
+        return None
+    return text
+
+
+def normalize_args(args: argparse.Namespace) -> None:
+    args.links_parquet = clean_optional_text(args.links_parquet)
+    args.ref_root = clean_optional_text(args.ref_root)
+    args.post_root = clean_optional_text(args.post_root)
+    args.output_pairs_csv = clean_optional_text(args.output_pairs_csv)
+    args.output_report_json = clean_optional_text(args.output_report_json)
+    args.output_ref_manifest_parquet = clean_optional_text(args.output_ref_manifest_parquet)
+    args.output_post_manifest_parquet = clean_optional_text(args.output_post_manifest_parquet)
+    args.model_column = clean_optional_text(args.model_column) or "model_name"
+    args.post_column = clean_optional_text(args.post_column) or "post_id"
+    args.encoding = clean_optional_text(args.encoding) or "utf-8"
+
+
+def validate_args(args: argparse.Namespace) -> None:
+    if not args.links_parquet:
+        raise ValueError("links-parquet is required")
+    if not args.output_pairs_csv:
+        raise ValueError("output-pairs-csv is required")
+    if args.batch_size <= 0:
+        raise ValueError("batch-size must be > 0")
+    if args.log_every_rows < 0:
+        raise ValueError("log-every-rows must be >= 0")
 
 
 def normalize_text(value: object) -> Optional[str]:
@@ -246,8 +353,162 @@ def top_counter(counter: Counter, limit: int = 20) -> List[Tuple[str, int]]:
     return [(str(k), int(v)) for k, v in counter.most_common(limit)]
 
 
+def iter_image_paths(folder: Path, recursive: bool) -> Iterable[Path]:
+    if recursive:
+        candidates = folder.rglob("*")
+    else:
+        candidates = folder.glob("*")
+    image_paths = [
+        p
+        for p in candidates
+        if p.is_file() and p.suffix.lower() in IMAGE_EXTS
+    ]
+    image_paths.sort(key=lambda p: p.as_posix())
+    for path in image_paths:
+        yield path
+
+
+def iter_target_folder_ids(root: Path, target_ids: Optional[Set[str]]) -> Iterable[str]:
+    if target_ids is None:
+        folders = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name)
+        for folder in folders:
+            folder_id = folder.name.strip()
+            if folder_id:
+                yield folder_id
+        return
+
+    for folder_id in sorted(target_ids):
+        if folder_id:
+            yield folder_id
+
+
+def write_reference_manifest_parquet(
+    ref_root: Path,
+    output_path: Path,
+    target_ref_ids: Optional[Set[str]],
+    recursive: bool,
+) -> ManifestStats:
+    schema = pa.schema(
+        [
+            pa.field("reference_id", pa.string()),
+            pa.field("reference_image_path", pa.string()),
+        ]
+    )
+
+    stats = ManifestStats()
+    rows: List[dict] = []
+    writer: Optional[pq.ParquetWriter] = None
+
+    def flush_rows() -> None:
+        nonlocal writer
+        if not rows:
+            return
+        table = pa.Table.from_pylist(rows, schema=schema)
+        if writer is None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            writer = pq.ParquetWriter(str(output_path), schema, compression="zstd")
+        writer.write_table(table, row_group_size=4096)
+        rows.clear()
+
+    try:
+        for reference_id in iter_target_folder_ids(ref_root, target_ref_ids):
+            stats.folder_candidates += 1
+            folder = ref_root / reference_id
+            if not folder.exists() or not folder.is_dir():
+                stats.missing_folders += 1
+                continue
+
+            stats.folders_scanned += 1
+            for image_path in iter_image_paths(folder, recursive):
+                rows.append(
+                    {
+                        "reference_id": reference_id,
+                        "reference_image_path": str(image_path.resolve()),
+                    }
+                )
+                stats.image_rows += 1
+                if len(rows) >= 10_000:
+                    flush_rows()
+
+        flush_rows()
+        if writer is None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            empty_table = pa.Table.from_pylist([], schema=schema)
+            pq.write_table(empty_table, str(output_path), compression="zstd")
+    finally:
+        if writer is not None:
+            writer.close()
+
+    return stats
+
+
+def write_post_manifest_parquet(
+    post_root: Path,
+    output_path: Path,
+    target_post_ids: Optional[Set[str]],
+    recursive: bool,
+) -> ManifestStats:
+    schema = pa.schema(
+        [
+            pa.field("post_id", pa.string()),
+            pa.field("post_image_id", pa.string()),
+            pa.field("post_image_path", pa.string()),
+        ]
+    )
+
+    stats = ManifestStats()
+    rows: List[dict] = []
+    writer: Optional[pq.ParquetWriter] = None
+
+    def flush_rows() -> None:
+        nonlocal writer
+        if not rows:
+            return
+        table = pa.Table.from_pylist(rows, schema=schema)
+        if writer is None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            writer = pq.ParquetWriter(str(output_path), schema, compression="zstd")
+        writer.write_table(table, row_group_size=4096)
+        rows.clear()
+
+    try:
+        for post_id in iter_target_folder_ids(post_root, target_post_ids):
+            stats.folder_candidates += 1
+            folder = post_root / post_id
+            if not folder.exists() or not folder.is_dir():
+                stats.missing_folders += 1
+                continue
+
+            stats.folders_scanned += 1
+            for image_path in iter_image_paths(folder, recursive):
+                image_rel = image_path.relative_to(post_root).as_posix()
+                rows.append(
+                    {
+                        "post_id": post_id,
+                        "post_image_id": image_rel,
+                        "post_image_path": str(image_path.resolve()),
+                    }
+                )
+                stats.image_rows += 1
+                if len(rows) >= 10_000:
+                    flush_rows()
+
+        flush_rows()
+        if writer is None:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            empty_table = pa.Table.from_pylist([], schema=schema)
+            pq.write_table(empty_table, str(output_path), compression="zstd")
+    finally:
+        if writer is not None:
+            writer.close()
+
+    return stats
+
+
 def main() -> None:
     args = parse_args()
+    normalize_args(args)
+    validate_args(args)
 
     links_parquet = Path(args.links_parquet).expanduser().resolve()
     ref_root = Path(args.ref_root).expanduser().resolve() if args.ref_root else None
@@ -258,9 +519,24 @@ def main() -> None:
         if args.output_report_json
         else None
     )
+    output_ref_manifest = (
+        Path(args.output_ref_manifest_parquet).expanduser().resolve()
+        if args.output_ref_manifest_parquet
+        else None
+    )
+    output_post_manifest = (
+        Path(args.output_post_manifest_parquet).expanduser().resolve()
+        if args.output_post_manifest_parquet
+        else None
+    )
 
     if not links_parquet.exists():
         raise FileNotFoundError(f"links parquet not found: {links_parquet}")
+
+    if output_ref_manifest is not None and ref_root is None:
+        raise ValueError("--ref-root is required when --output-ref-manifest-parquet is set")
+    if output_post_manifest is not None and post_root is None:
+        raise ValueError("--post-root is required when --output-post-manifest-parquet is set")
 
     print("=" * 80)
     print("Extract pairs from parquet mapping")
@@ -271,6 +547,11 @@ def main() -> None:
     print(f"output pairs  : {output_pairs_csv}")
     print(f"validate      : {args.validate_folders}")
     print(f"dedupe        : {args.dedupe_pairs}")
+    print(f"manifest scope: {args.manifest_scope}")
+    if output_ref_manifest:
+        print(f"ref manifest  : {output_ref_manifest}")
+    if output_post_manifest:
+        print(f"post manifest : {output_post_manifest}")
     if output_report_json:
         print(f"output report : {output_report_json}")
 
@@ -280,6 +561,8 @@ def main() -> None:
     post_scan: Optional[FolderScan] = None
     ref_map: Dict[str, int] = {}
     post_map: Dict[str, int] = {}
+    manifest_requested = output_ref_manifest is not None or output_post_manifest is not None
+    total_steps = 5 if manifest_requested else 4
 
     if args.validate_folders:
         if ref_root is None:
@@ -288,7 +571,7 @@ def main() -> None:
             raise ValueError("--post-root is required when --validate-folders is enabled")
 
         print("-" * 80)
-        print("[1/4] 扫描参考图目录...")
+        print(f"[1/{total_steps}] 扫描参考图目录...")
         ref_scan = scan_image_folders(ref_root, recursive=args.recursive_scan)
         print(
             f"ref folders={ref_scan.folder_count}, "
@@ -296,7 +579,7 @@ def main() -> None:
             f"images={ref_scan.image_count}"
         )
 
-        print("[2/4] 扫描 post 图目录...")
+        print(f"[2/{total_steps}] 扫描 post 图目录...")
         post_scan = scan_image_folders(post_root, recursive=args.recursive_scan)
         print(
             f"post folders={post_scan.folder_count}, "
@@ -308,12 +591,16 @@ def main() -> None:
         post_map = post_scan.image_count_by_folder
     else:
         print("-" * 80)
-        print("[1/4] 跳过目录扫描（--no-validate-folders）")
-        print("[2/4] 跳过目录扫描（--no-validate-folders）")
+        print(f"[1/{total_steps}] 跳过目录扫描（--no-validate-folders）")
+        print(f"[2/{total_steps}] 跳过目录扫描（--no-validate-folders）")
 
     stats = ExtractStats()
     missing_ref_names: Counter = Counter()
     missing_post_ids: Counter = Counter()
+    manifest_ref_ids: Set[str] = set()
+    manifest_post_ids: Set[str] = set()
+    ref_manifest_stats: Optional[ManifestStats] = None
+    post_manifest_stats: Optional[ManifestStats] = None
 
     output_pairs_csv.parent.mkdir(parents=True, exist_ok=True)
     raw_output_fp = None
@@ -335,7 +622,7 @@ def main() -> None:
             raw_writer.writerow(["person_id", "post_id"])
 
         try:
-            print("[3/4] 读取 parquet 并提取有效 pair...")
+            print(f"[3/{total_steps}] 读取 parquet 并提取有效 pair...")
             pf = pq.ParquetFile(links_parquet)
             source_columns = set(pf.schema.names)
 
@@ -393,6 +680,8 @@ def main() -> None:
 
                     stats.valid_rows += 1
                     valid_pairs.append((person_id, pid))
+                    manifest_ref_ids.add(person_id)
+                    manifest_post_ids.add(pid)
 
                 if valid_pairs:
                     if args.dedupe_pairs:
@@ -429,7 +718,7 @@ def main() -> None:
             else:
                 stats.duplicate_pairs_dropped = 0
 
-            print("[4/4] 写出 pairs.csv...")
+            print(f"[4/{total_steps}] 写出 pairs.csv...")
             if args.dedupe_pairs:
                 if store is None:
                     raise RuntimeError("internal error: store is None in final write")
@@ -443,6 +732,53 @@ def main() -> None:
                     raise RuntimeError("internal error: raw_output_fp is None")
                 raw_output_fp.flush()
                 written = stats.output_rows
+
+            if manifest_requested:
+                print(f"[{total_steps}/{total_steps}] 生成路径 manifest parquet...")
+                target_ref_ids: Optional[Set[str]]
+                target_post_ids: Optional[Set[str]]
+                if args.manifest_scope == "all-folders":
+                    target_ref_ids = None
+                    target_post_ids = None
+                else:
+                    target_ref_ids = manifest_ref_ids
+                    target_post_ids = manifest_post_ids
+
+                if output_ref_manifest is not None:
+                    if ref_root is None:
+                        raise ValueError(
+                            "--ref-root is required when writing ref manifest parquet"
+                        )
+                    ref_manifest_stats = write_reference_manifest_parquet(
+                        ref_root=ref_root,
+                        output_path=output_ref_manifest,
+                        target_ref_ids=target_ref_ids,
+                        recursive=args.recursive_scan,
+                    )
+                    print(
+                        "  ref manifest: "
+                        f"rows={ref_manifest_stats.image_rows:,}, "
+                        f"folders_scanned={ref_manifest_stats.folders_scanned:,}, "
+                        f"missing_folders={ref_manifest_stats.missing_folders:,}"
+                    )
+
+                if output_post_manifest is not None:
+                    if post_root is None:
+                        raise ValueError(
+                            "--post-root is required when writing post manifest parquet"
+                        )
+                    post_manifest_stats = write_post_manifest_parquet(
+                        post_root=post_root,
+                        output_path=output_post_manifest,
+                        target_post_ids=target_post_ids,
+                        recursive=args.recursive_scan,
+                    )
+                    print(
+                        "  post manifest: "
+                        f"rows={post_manifest_stats.image_rows:,}, "
+                        f"folders_scanned={post_manifest_stats.folders_scanned:,}, "
+                        f"missing_folders={post_manifest_stats.missing_folders:,}"
+                    )
 
         finally:
             if store is not None:
@@ -465,6 +801,10 @@ def main() -> None:
     print(f"missing post image rows     : {stats.missing_post_images_rows:,}")
     print(f"elapsed seconds             : {elapsed:.2f}")
     print(f"output pairs csv            : {output_pairs_csv}")
+    if output_ref_manifest is not None:
+        print(f"output ref manifest parquet : {output_ref_manifest}")
+    if output_post_manifest is not None:
+        print(f"output post manifest parquet: {output_post_manifest}")
 
     if output_report_json:
         output_report_json.parent.mkdir(parents=True, exist_ok=True)
@@ -473,6 +813,7 @@ def main() -> None:
                 "links_parquet": str(links_parquet),
                 "ref_root": str(ref_root),
                 "post_root": str(post_root),
+                "manifest_scope": args.manifest_scope,
             },
             "scan": {
                 "ref": {
@@ -502,6 +843,38 @@ def main() -> None:
             "top_missing_ref_names": top_counter(missing_ref_names),
             "top_missing_post_ids": top_counter(missing_post_ids),
             "output_pairs_csv": str(output_pairs_csv),
+            "manifests": {
+                "output_ref_manifest_parquet": str(output_ref_manifest)
+                if output_ref_manifest is not None
+                else None,
+                "output_post_manifest_parquet": str(output_post_manifest)
+                if output_post_manifest is not None
+                else None,
+                "ref": {
+                    "folder_candidates": ref_manifest_stats.folder_candidates
+                    if ref_manifest_stats
+                    else 0,
+                    "folders_scanned": ref_manifest_stats.folders_scanned
+                    if ref_manifest_stats
+                    else 0,
+                    "missing_folders": ref_manifest_stats.missing_folders
+                    if ref_manifest_stats
+                    else 0,
+                    "image_rows": ref_manifest_stats.image_rows if ref_manifest_stats else 0,
+                },
+                "post": {
+                    "folder_candidates": post_manifest_stats.folder_candidates
+                    if post_manifest_stats
+                    else 0,
+                    "folders_scanned": post_manifest_stats.folders_scanned
+                    if post_manifest_stats
+                    else 0,
+                    "missing_folders": post_manifest_stats.missing_folders
+                    if post_manifest_stats
+                    else 0,
+                    "image_rows": post_manifest_stats.image_rows if post_manifest_stats else 0,
+                },
+            },
         }
         with open(output_report_json, "w", encoding="utf-8") as fp:
             json.dump(report, fp, ensure_ascii=False, indent=2)

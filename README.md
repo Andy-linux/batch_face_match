@@ -175,9 +175,52 @@ bob,post_1001
 - 列名支持：`person_id` 或 `reference_id`
 - 只有出现在关联表的 `(person_id, post_id)` 会参与匹配
 
+### 2.4 推荐：预构建路径 Manifest（避免每次遍历目录）
+
+可用 `extract_pairs_from_parquet.py` 一次性同时产出：
+
+- `pairs.csv`（关系层）
+- `ref_images_manifest.parquet`（`reference_id -> reference_image_path`）
+- `post_images_manifest.parquet`（`post_id -> post_image_id/post_image_path`）
+
+```bash
+python extract_pairs_from_parquet.py \
+  --links-parquet input/model_post_links.parquet \
+  --ref-root input/ref_people \
+  --post-root input/post \
+  --output-pairs-csv input/pairs.csv \
+  --output-ref-manifest-parquet input/ref_images_manifest.parquet \
+  --output-post-manifest-parquet input/post_images_manifest.parquet \
+  --manifest-scope pair-targeted \
+  --output-report-json output/extract_report.json
+```
+
+`--manifest-scope` 说明：
+
+- `pair-targeted`（推荐）：只为有效 pair 涉及到的 `reference_id/post_id` 生成清单。
+- `all-folders`：全量扫描根目录下所有一级子目录，生成全量清单。
+
 ---
 
 ## 3. 使用方式
+
+### 3.0 按配置区直接跑（无需长 CLI）
+
+1) 先改 `extract_pairs_from_parquet.py` 顶部 `CONFIG`（links/ref/post 路径与输出路径）。
+
+2) 直接执行：
+
+```bash
+python extract_pairs_from_parquet.py
+```
+
+3) 再改 `batch_face_match.py` 顶部 `CONFIG`（推荐填 `references_manifest_parquet`、`post_images_manifest_parquet`、`pairs_csv`）。
+
+4) 直接执行：
+
+```bash
+python batch_face_match.py
+```
 
 ## 3.1 一键运行（按脚本内配置区）
 
@@ -208,6 +251,22 @@ python batch_face_match.py \
   --det-thresh-fallback 0.15 \
   --reference-agg max \
   --enable-flip-pass
+```
+
+#### 全流程（使用 Manifest，避免目录遍历）
+
+```bash
+python batch_face_match.py \
+  --run-mode full \
+  --references-manifest-parquet input/ref_images_manifest.parquet \
+  --post-images-manifest-parquet input/post_images_manifest.parquet \
+  --pairs-csv input/pairs.csv \
+  --output-root output/match_results \
+  --cache-root output/post_face_cache \
+  --state-db output/runtime_state.sqlite3 \
+  --reference-scope active-posts \
+  --reference-cache \
+  --no-emit-post-no-images-rows
 ```
 
 #### 仅缓存阶段
@@ -308,3 +367,9 @@ python -m pip install -r requirements-cpu.txt
 - `face_compare.py`：单参考图对比脚本
 - `download_images.py`：下载辅助脚本
 - `test_insightface.py`：环境与模型加载检查
+- `extract_pairs_from_parquet.py`：从 mapping parquet 生成 `pairs.csv` 与可选 manifest
+
+配置文档：
+
+- `docs/batch_face_match_config.md`
+- `docs/extract_pairs_from_parquet_config.md`
