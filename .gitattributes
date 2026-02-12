@@ -1,0 +1,22 @@
+# Normalize text files to LF in repository
+* text=auto eol=lf
+
+# Keep common source/docs as text
+*.py text eol=lf
+*.md text eol=lf
+*.csv text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+
+# Treat binary assets as binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.bmp binary
+*.parquet binary
+*.onnx binary
+*.zip binary
+*.dll binary
+*.so binary

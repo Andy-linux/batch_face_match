@@ -1,0 +1,14 @@
+# Runtime dependencies (Ubuntu 24.04 LTS, GPU-first)
+# Recommended Python: 3.10
+# NOTE:
+# - onnxruntime-gpu requires NVIDIA driver + CUDA runtime + cuDNN runtime installed at OS level.
+# - This file does NOT install CUDA/cuDNN for you.
+
+insightface==0.7.3
+onnxruntime-gpu==1.23.2
+opencv-python-headless==4.10.0.84
+numpy==1.26.4
+pyarrow==17.0.0
+requests==2.32.3
+
+# python -m pip install -U onnxruntime-gpu insightface

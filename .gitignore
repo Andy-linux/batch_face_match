@@ -1,0 +1,58 @@
+# --- Python bytecode / cache ---
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- Python tooling caches ---
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# --- Virtual environments ---
+.venv/
+venv/
+env/
+
+# --- Build / package artifacts ---
+build/
+dist/
+*.egg-info/
+
+# --- IDE / OS files ---
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+
+# --- Runtime data (project-specific) ---
+input/
+output/
+test_output.jpg
+
+# --- Downloaded models / caches ---
+.cache/
+
+# --- Local runtime state ---
+*.sqlite
+*.sqlite3
+*.sqlite3-shm
+*.sqlite3-wal
+
+# --- Logs / temp files ---
+*.log
+*.tmp
+*.temp
+
+# --- Browser automation runtime ---
+.playwright-mcp/
+
+# --- Compressed files ---
+*.zip
+*.parquet

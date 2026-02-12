@@ -1,0 +1,3121 @@
+"""
+Batch face matching pipeline for reference-post workloads.
+
+Highlights:
+- Multi-person and multi-reference support (one person can have 1..N refs)
+- Two-stage processing for large runs:
+  1) cache-post-faces: detect + embedding cache for post images
+  2) match-from-cache: offline match refs to cached post faces
+- full mode runs stage 1 then stage 2 in one command
+- Partitioned multi-file parquet outputs with rolling writes
+- Resume/idempotency-oriented task state via SQLite (WAL)
+- Pose estimation proxy fields from existing face keypoints (no extra model)
+
+This script is designed for large-scale jobs and avoids end-of-run giant writes.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import queue
+import sqlite3
+import threading
+import time
+import uuid
+import zlib
+from collections import OrderedDict, defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+import onnxruntime as ort
+from numpy.linalg import norm
+
+try:
+    ort.preload_dlls(cuda=True, cudnn=True, directory="")
+except Exception:
+    pass
+
+from insightface.app import FaceAnalysis
+from insightface.app.common import Face
+
+try:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+except Exception:
+    pa = None
+    pq = None
+
+# -----------------------------------------------------------------------------
+# Config Zone
+# -----------------------------------------------------------------------------
+
+CONFIG = {
+    "inputs": {
+        "references_csv": "docs/examples/references.csv",
+        "references_root": "/mnt/media_assets/insightface/input/ref",
+        "reference_image": None,
+        "reference_id": None,
+        "pairs_csv": "/mnt/media_assets/insightface/input/pairs_valid.csv",
+        "post_images_csv": None,
+        "posts_root": "/mnt/media_assets/insightface/input/post",
+        "path_base": ".",
+    },
+    "pipeline": {
+        "run_mode": "match-from-cache",  # full | cache-post-faces | match-from-cache
+        "resume": True,
+        "state_db": "output/runtime_state.sqlite3",
+        "max_retries": 3,
+        "stale_running_seconds": 900,
+        "log_every_images": 200,
+    },
+    "output": {
+        "result_root": "output/match_results",
+        "cache_root": "output/post_face_cache",
+        "cache_input_root": None,
+        "meta_json": "output/match_run_meta.json",
+        "compression": "zstd",
+        "flush_rows": 5000,
+        "max_rows_per_file": 300000,
+        "max_file_mb": 256,
+        "row_group_size": 16000,
+        "cache_flush_rows": 2000,
+        "cache_max_rows_per_file": 80000,
+        "cache_max_file_mb": 256,
+        "cache_row_group_size": 4000,
+        "cache_bucket_count": 256,
+        "max_open_cache_partitions": 16,
+    },
+    "io": {
+        "prefetch_workers": 32,
+        "prefetch_inflight": 128,
+        "match_workers": 32,
+        "gpu_device_ids": "0,1,2,3",
+        "gpu_task_split": "post-hash",  # post-hash | round-robin
+        "gpu_result_queue_size": 128,
+    },
+    "model": {
+        "model_pack": "buffalo_l",
+        "model_root": ".cache/insightface",
+        "det_sizes": "640x640,960x960",
+        "det_mode": "recall",  # fast | recall
+        "det_thresh": 0.35,
+        "det_thresh_fallback": 0.20,
+        "enable_flip_pass": False,
+        "max_faces_per_image": 0,
+        "dedupe_iou": 0.55,
+        "min_face_area_ratio": 0.0004,
+        "max_bbox_aspect": 3.5,
+        "reference_det_thresh": 0.10,
+        "reference_pad_ratios": "0.5,1.0",
+        "reference_small_side_threshold": 384,
+        "reference_agg": "max",  # max | mean
+    },
+    "decision": {
+        "match_threshold": 0.20,
+        "suspect_threshold": 0.15,
+        "emit_all_faces": False,
+    },
+}
+
+IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+RUN_MODES = {"full", "cache-post-faces", "match-from-cache"}
+
+# -----------------------------------------------------------------------------
+# Data Models
+# -----------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class DetectPass:
+    name: str
+    input_size: Tuple[int, int]
+    det_thresh: float
+    flip: bool = False
+
+@dataclass(frozen=True)
+class ImageTask:
+    post_id: str
+    image_id: str
+    image_path: str
+
+    @property
+    def task_key(self) -> str:
+        return f"{self.post_id}::{self.image_id}"
+
+@dataclass
+class CacheTaskResult:
+    task_key: str
+    partition_key: str
+    image_status: str
+    rows: List[dict]
+    face_rows: int
+    success: bool
+    error_code: Optional[str] = None
+    error_message: Optional[str] = None
+
+@dataclass
+class ReferenceInfo:
+    reference_id: str
+    raw_paths: List[str]
+    resolved_paths: List[str]
+    valid_image_paths: List[str]
+    valid_det_scores: List[float]
+    embedding_matrix: Optional[np.ndarray]
+    embedding_norms: Optional[np.ndarray]
+    status: str
+    error_message: str = ""
+
+    @property
+    def image_count(self) -> int:
+        return len(self.resolved_paths)
+
+    @property
+    def valid_count(self) -> int:
+        return len(self.valid_image_paths)
+
+    @property
+    def canonical_path(self) -> str:
+        if not self.resolved_paths:
+            return ""
+        return self.resolved_paths[0]
+
+    @property
+    def best_det_score(self) -> Optional[float]:
+        if not self.valid_det_scores:
+            return None
+        return float(max(self.valid_det_scores))
+
+@dataclass
+class RunContext:
+    run_id: str
+    run_utc: str
+    run_date: str
+    run_label: str
+    result_run_dir: str
+    cache_run_dir: str
+
+    def to_json(self) -> str:
+        return json.dumps(
+            {
+                "run_id": self.run_id,
+                "run_utc": self.run_utc,
+                "run_date": self.run_date,
+                "run_label": self.run_label,
+                "result_run_dir": self.result_run_dir,
+                "cache_run_dir": self.cache_run_dir,
+            },
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def from_json(text: str) -> "RunContext":
+        payload = json.loads(text)
+        return RunContext(
+            run_id=payload["run_id"],
+            run_utc=payload["run_utc"],
+            run_date=payload["run_date"],
+            run_label=payload["run_label"],
+            result_run_dir=payload["result_run_dir"],
+            cache_run_dir=payload["cache_run_dir"],
+        )
+
+# -----------------------------------------------------------------------------
+# Utility
+# -----------------------------------------------------------------------------
+
+def now_utc_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+def clean_optional_text(value: Optional[str]) -> Optional[str]:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if text.lower() == "none":
+        return None
+    return text
+
+def resolve_path(path_text: str, base_dir: Path) -> Path:
+    path = Path(path_text)
+    if not path.is_absolute():
+        path = (base_dir / path).resolve()
+    return path
+
+def parse_det_sizes(value: str) -> List[Tuple[int, int]]:
+    sizes: List[Tuple[int, int]] = []
+    for token in value.split(","):
+        token = token.strip().lower()
+        if not token:
+            continue
+        if "x" in token:
+            left, right = token.split("x", 1)
+            width, height = int(left), int(right)
+        else:
+            width = height = int(token)
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid det size: {token}")
+        sizes.append((width, height))
+    if not sizes:
+        raise ValueError("det-sizes is empty")
+    return sizes
+
+def parse_float_list(value: str) -> List[float]:
+    values: List[float] = []
+    for token in value.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        number = float(token)
+        if number <= 0:
+            raise ValueError(f"Invalid float list value: {token}")
+        values.append(number)
+    return values
+
+def parse_int_list(value: str) -> List[int]:
+    values: List[int] = []
+    for token in value.split(","):
+        token = token.strip()
+        if not token:
+            continue
+        number = int(token)
+        values.append(number)
+    return values
+
+def stable_post_bucket(post_id: str, bucket_count: int) -> int:
+    if bucket_count <= 1:
+        return 0
+    return zlib.crc32(post_id.encode("utf-8")) % bucket_count
+
+def load_csv_rows(path: str, required_columns: Sequence[str]) -> Iterable[dict]:
+    with open(path, "r", encoding="utf-8-sig", newline="") as fp:
+        reader = csv.DictReader(fp)
+        if reader.fieldnames is None:
+            raise ValueError(f"CSV has no header: {path}")
+        missing = [column for column in required_columns if column not in reader.fieldnames]
+        if missing:
+            raise ValueError(f"CSV missing columns {missing}: {path}")
+        for row in reader:
+            cleaned = {
+                key: (value.strip() if isinstance(value, str) else value)
+                for key, value in row.items()
+            }
+            yield cleaned
+
+def add_reference_path(
+    references: Dict[str, List[str]], reference_id: str, reference_path: str
+) -> None:
+    ref_id = reference_id.strip()
+    ref_path = reference_path.strip()
+    if not ref_id or not ref_path:
+        return
+    bucket = references.setdefault(ref_id, [])
+    if ref_path not in bucket:
+        bucket.append(ref_path)
+
+def load_references_from_root(
+    references_root: str, base_dir: Path
+) -> Dict[str, List[str]]:
+    print(f"[DEBUG] Loading references from root: {references_root}")
+    root = resolve_path(references_root, base_dir)
+    if not root.exists():
+        raise FileNotFoundError(f"references root not found: {references_root}")
+    if not root.is_dir():
+        raise ValueError(f"references root is not a directory: {references_root}")
+
+    references: Dict[str, List[str]] = {}
+    person_dirs = sorted((path for path in root.iterdir() if path.is_dir()), key=lambda p: p.name)
+    print(f"[DEBUG] Found {len(person_dirs)} person directories")
+    for idx, person_dir in enumerate(person_dirs, 1):
+        person_id = person_dir.name.strip()
+        if not person_id:
+            continue
+        references.setdefault(person_id, [])
+        image_files = sorted(person_dir.rglob("*"), key=lambda p: p.as_posix())
+        for image_path in image_files:
+            if not image_path.is_file():
+                continue
+            if image_path.suffix.lower() not in IMAGE_EXTS:
+                continue
+            add_reference_path(references, person_id, str(image_path.resolve()))
+        if idx % 100 == 0:
+            print(f"[DEBUG] Processed {idx}/{len(person_dirs)} person directories")
+    print(f"[DEBUG] Loaded {len(references)} references from root")
+    return references
+
+def load_references(args: argparse.Namespace, base_dir: Path) -> Dict[str, List[str]]:
+    print(f"[DEBUG] Starting reference loading...")
+    references: Dict[str, List[str]] = {}
+
+    if args.references_csv:
+        print(f"[DEBUG] Loading references from CSV: {args.references_csv}")
+        with open(args.references_csv, "r", encoding="utf-8-sig", newline="") as fp:
+            reader = csv.DictReader(fp)
+            if reader.fieldnames is None:
+                raise ValueError(f"CSV has no header: {args.references_csv}")
+
+            id_column = None
+            for candidate in ("reference_id", "person_id"):
+                if candidate in reader.fieldnames:
+                    id_column = candidate
+                    break
+
+            path_column = None
+            for candidate in ("reference_image_path", "image_path"):
+                if candidate in reader.fieldnames:
+                    path_column = candidate
+                    break
+
+            if id_column is None or path_column is None:
+                raise ValueError(
+                    "references CSV must contain one id column "
+                    "(reference_id/person_id) and one path column "
+                    "(reference_image_path/image_path)"
+                )
+
+            row_count = 0
+            for row in reader:
+                row_count += 1
+                reference_id = (row.get(id_column) or "").strip()
+                reference_path = (row.get(path_column) or "").strip()
+                add_reference_path(references, reference_id, reference_path)
+                if row_count % 1000 == 0:
+                    print(f"[DEBUG] Processed {row_count} CSV rows")
+        print(f"[DEBUG] Loaded {len(references)} references from CSV")
+
+    if args.reference_image:
+        reference_id = (args.reference_id or Path(args.reference_image).stem).strip()
+        add_reference_path(references, reference_id, args.reference_image)
+
+    if args.references_root:
+        root_refs = load_references_from_root(args.references_root, base_dir)
+        for reference_id, paths in root_refs.items():
+            references.setdefault(reference_id, [])
+            for path in paths:
+                add_reference_path(references, reference_id, path)
+
+    if not references:
+        raise ValueError("No references loaded")
+
+    for reference_id in references:
+        references[reference_id] = sorted(references[reference_id], key=lambda x: x.lower())
+    return references
+
+def load_pairs(pairs_csv: str) -> Tuple[Dict[str, List[str]], int, int]:
+    print(f"[DEBUG] Loading pairs from: {pairs_csv}")
+    post_to_refs: Dict[str, set] = defaultdict(set)
+    seen = set()
+    duplicate_count = 0
+
+    with open(pairs_csv, "r", encoding="utf-8-sig", newline="") as fp:
+        reader = csv.DictReader(fp)
+        if reader.fieldnames is None:
+            raise ValueError(f"CSV has no header: {pairs_csv}")
+
+        ref_column = None
+        for candidate in ("reference_id", "person_id"):
+            if candidate in reader.fieldnames:
+                ref_column = candidate
+                break
+
+        if ref_column is None or "post_id" not in reader.fieldnames:
+            raise ValueError(
+                "pairs CSV must contain post_id and one id column "
+                "(reference_id/person_id)"
+            )
+
+        row_count = 0
+        for row in reader:
+            row_count += 1
+            reference_id = (row.get(ref_column) or "").strip()
+            post_id = (row.get("post_id") or "").strip()
+            if not reference_id or not post_id:
+                continue
+            key = (reference_id, post_id)
+            if key in seen:
+                duplicate_count += 1
+                continue
+            seen.add(key)
+            post_to_refs[post_id].add(reference_id)
+            if row_count % 10000 == 0:
+                print(f"[DEBUG] Loaded {row_count} pairs rows, {len(seen)} unique pairs")
+
+    ordered = {post_id: sorted(list(refs)) for post_id, refs in post_to_refs.items()}
+    print(f"[DEBUG] Pairs loaded: {len(seen)} unique pairs, {duplicate_count} duplicates, {len(ordered)} posts")
+    return ordered, len(seen), duplicate_count
+
+def load_post_images_from_csv(
+    csv_path: str, target_post_ids: set
+) -> Dict[str, List[Tuple[str, str]]]:
+    post_images: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    dedupe: Dict[str, set] = defaultdict(set)
+    for row in load_csv_rows(csv_path, ["post_id", "image_path"]):
+        post_id = row["post_id"]
+        if post_id not in target_post_ids:
+            continue
+        image_path = row["image_path"]
+        image_id = row.get("image_id") or Path(image_path).name
+        if not image_path:
+            continue
+        key = (image_id, image_path)
+        if key in dedupe[post_id]:
+            continue
+        dedupe[post_id].add(key)
+        post_images[post_id].append((image_id, image_path))
+    for post_id in post_images:
+        post_images[post_id].sort(key=lambda x: x[0])
+    return post_images
+
+def load_post_images_from_root(
+    posts_root: str, target_post_ids: set
+) -> Dict[str, List[Tuple[str, str]]]:
+    root = Path(posts_root).resolve()
+    if not root.exists():
+        raise FileNotFoundError(f"posts root not found: {posts_root}")
+
+    post_images: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    for file_path in root.rglob("*"):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix.lower() not in IMAGE_EXTS:
+            continue
+        rel = file_path.relative_to(root)
+        if len(rel.parts) < 2:
+            continue
+        post_id = rel.parts[0]
+        if post_id not in target_post_ids:
+            continue
+        image_id = rel.as_posix()
+        post_images[post_id].append((image_id, str(file_path)))
+    for post_id in post_images:
+        post_images[post_id].sort(key=lambda x: x[0])
+    return post_images
+
+def build_image_tasks(
+    post_to_refs: Dict[str, List[str]],
+    post_images: Dict[str, List[Tuple[str, str]]],
+) -> List[ImageTask]:
+    tasks: List[ImageTask] = []
+    for post_id in sorted(post_to_refs.keys()):
+        for image_id, image_path in post_images.get(post_id, []):
+            tasks.append(ImageTask(post_id=post_id, image_id=image_id, image_path=image_path))
+    return tasks
+
+def iter_prefetched_images(
+    tasks: Sequence[ImageTask],
+    base_dir: Path,
+    workers: int,
+    inflight: int,
+) -> Iterator[Tuple[ImageTask, Path, Optional[np.ndarray]]]:
+    if not tasks:
+        return
+
+    def submit_task(
+        executor: ThreadPoolExecutor,
+        task: ImageTask,
+    ) -> Tuple[ImageTask, Path, Future]:
+        resolved = resolve_path(task.image_path, base_dir)
+        future = executor.submit(cv2.imread, str(resolved))
+        return task, resolved, future
+
+    if workers <= 1 or inflight <= 1:
+        for task in tasks:
+            resolved = resolve_path(task.image_path, base_dir)
+            yield task, resolved, cv2.imread(str(resolved))
+        return
+
+    task_iter = iter(tasks)
+    max_inflight = max(1, inflight)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        queue: deque = deque()
+
+        while len(queue) < max_inflight:
+            try:
+                queue.append(submit_task(executor, next(task_iter)))
+            except StopIteration:
+                break
+
+        while queue:
+            task, resolved, future = queue.popleft()
+            image = future.result()
+            yield task, resolved, image
+            try:
+                queue.append(submit_task(executor, next(task_iter)))
+            except StopIteration:
+                pass
+
+# -----------------------------------------------------------------------------
+# Detection / Embedding
+# -----------------------------------------------------------------------------
+
+def bbox_iou(b1: np.ndarray, b2: np.ndarray) -> float:
+    x1 = max(float(b1[0]), float(b2[0]))
+    y1 = max(float(b1[1]), float(b2[1]))
+    x2 = min(float(b1[2]), float(b2[2]))
+    y2 = min(float(b1[3]), float(b2[3]))
+    inter_w = max(0.0, x2 - x1)
+    inter_h = max(0.0, y2 - y1)
+    inter = inter_w * inter_h
+    area1 = max(0.0, float(b1[2] - b1[0])) * max(0.0, float(b1[3] - b1[1]))
+    area2 = max(0.0, float(b2[2] - b2[0])) * max(0.0, float(b2[3] - b2[1]))
+    denom = area1 + area2 - inter
+    if denom <= 0:
+        return 0.0
+    return inter / denom
+
+def normalize_bbox(
+    bbox: np.ndarray, width: int, height: int
+) -> Tuple[float, float, float, float]:
+    x1 = float(np.clip(bbox[0] / max(width, 1), 0.0, 1.0))
+    y1 = float(np.clip(bbox[1] / max(height, 1), 0.0, 1.0))
+    x2 = float(np.clip(bbox[2] / max(width, 1), 0.0, 1.0))
+    y2 = float(np.clip(bbox[3] / max(height, 1), 0.0, 1.0))
+    return x1, y1, x2, y2
+
+def decision_from_similarity(
+    similarity: float, match_threshold: float, suspect_threshold: float
+) -> str:
+    if similarity >= match_threshold:
+        return "MATCH"
+    if similarity >= suspect_threshold:
+        return "MAYBE"
+    return "NO_MATCH"
+
+def build_detect_passes(
+    det_sizes: Sequence[Tuple[int, int]],
+    det_thresh: float,
+    det_thresh_fallback: float,
+    enable_flip: bool,
+) -> List[DetectPass]:
+    passes: List[DetectPass] = []
+    base_size = det_sizes[0]
+    passes.append(DetectPass("base", base_size, det_thresh, False))
+
+    if det_thresh_fallback < det_thresh:
+        passes.append(DetectPass("base_low", base_size, det_thresh_fallback, False))
+
+    for idx, det_size in enumerate(det_sizes[1:], 1):
+        passes.append(
+            DetectPass(f"scale_{idx}", det_size, det_thresh_fallback, False)
+        )
+
+    if enable_flip:
+        extra = [
+            DetectPass(f"{p.name}_flip", p.input_size, p.det_thresh, True)
+            for p in passes
+        ]
+        passes.extend(extra)
+
+    return passes
+
+def detect_faces_in_pass(
+    app: FaceAnalysis,
+    image_bgr: np.ndarray,
+    detect_pass: DetectPass,
+    max_faces_per_image: int,
+) -> List[Face]:
+    det_model = app.det_model
+    original_thresh = float(det_model.det_thresh)
+    width = image_bgr.shape[1]
+    work_img = cv2.flip(image_bgr, 1) if detect_pass.flip else image_bgr
+
+    try:
+        det_model.det_thresh = detect_pass.det_thresh
+        bboxes, kpss = det_model.detect(
+            work_img,
+            input_size=detect_pass.input_size,
+            max_num=max_faces_per_image,
+            metric="default",
+        )
+    finally:
+        det_model.det_thresh = original_thresh
+
+    if bboxes is None or bboxes.shape[0] == 0:
+        return []
+
+    faces: List[Face] = []
+    for idx in range(bboxes.shape[0]):
+        bbox = bboxes[idx, 0:4].astype(np.float32)
+        score = float(bboxes[idx, 4])
+        kps = None
+        if kpss is not None:
+            kps = kpss[idx].astype(np.float32)
+
+        if detect_pass.flip:
+            bbox = np.array(
+                [width - bbox[2], bbox[1], width - bbox[0], bbox[3]],
+                dtype=np.float32,
+            )
+            if kps is not None:
+                kps[:, 0] = width - kps[:, 0]
+
+        face = Face(bbox=bbox, det_score=score, kps=kps)
+        face.detect_pass = detect_pass.name
+        face.detect_size = f"{detect_pass.input_size[0]}x{detect_pass.input_size[1]}"
+        face.detect_flip = bool(detect_pass.flip)
+        faces.append(face)
+    return faces
+
+def dedupe_faces_by_iou(faces: Sequence[Face], iou_threshold: float) -> List[Face]:
+    ordered = sorted(
+        faces, key=lambda f: float(getattr(f, "det_score", 0.0) or 0.0), reverse=True
+    )
+    kept: List[Face] = []
+    for face in ordered:
+        bbox = getattr(face, "bbox", None)
+        if bbox is None:
+            continue
+        overlap = False
+        for kept_face in kept:
+            kept_bbox = getattr(kept_face, "bbox", None)
+            if kept_bbox is None:
+                continue
+            if bbox_iou(bbox, kept_bbox) >= iou_threshold:
+                overlap = True
+                break
+        if overlap:
+            continue
+        kept.append(face)
+    return kept
+
+def filter_faces_by_geometry(
+    faces: Sequence[Face],
+    image_shape: Tuple[int, int, int],
+    min_face_area_ratio: float,
+    max_bbox_aspect: float,
+) -> List[Face]:
+    height, width = image_shape[:2]
+    valid: List[Face] = []
+    for face in faces:
+        bbox = getattr(face, "bbox", None)
+        if bbox is None or len(bbox) < 4:
+            continue
+        x1, y1, x2, y2 = [float(v) for v in bbox[:4]]
+        bw = max(0.0, x2 - x1)
+        bh = max(0.0, y2 - y1)
+        if bw <= 0 or bh <= 0:
+            continue
+        area_ratio = (bw * bh) / float(max(width * height, 1))
+        aspect = max(bw / bh, bh / bw)
+        if area_ratio < min_face_area_ratio:
+            continue
+        if aspect > max_bbox_aspect:
+            continue
+        face.bbox_area_ratio = float(area_ratio)
+        valid.append(face)
+    return valid
+
+def attach_embeddings(app: FaceAnalysis, image_bgr: np.ndarray, faces: Sequence[Face]) -> None:
+    for face in faces:
+        for task_name, model in app.models.items():
+            if task_name == "detection":
+                continue
+            model.get(image_bgr, face)
+
+def detect_faces_with_strategy(
+    app: FaceAnalysis,
+    image_bgr: np.ndarray,
+    detect_passes: Sequence[DetectPass],
+    detect_mode: str,
+    max_faces_per_image: int,
+    dedupe_iou: float,
+    min_face_area_ratio: float,
+    max_bbox_aspect: float,
+) -> List[Face]:
+    raw_faces: List[Face] = []
+
+    if detect_mode == "fast":
+        first_batch = detect_faces_in_pass(
+            app, image_bgr, detect_passes[0], max_faces_per_image
+        )
+        raw_faces.extend(first_batch)
+        if not first_batch:
+            for detect_pass in detect_passes[1:]:
+                raw_faces.extend(
+                    detect_faces_in_pass(app, image_bgr, detect_pass, max_faces_per_image)
+                )
+    else:
+        for detect_pass in detect_passes:
+            raw_faces.extend(
+                detect_faces_in_pass(app, image_bgr, detect_pass, max_faces_per_image)
+            )
+
+    if not raw_faces:
+        return []
+
+    deduped = dedupe_faces_by_iou(raw_faces, dedupe_iou)
+    filtered = filter_faces_by_geometry(
+        deduped, image_bgr.shape, min_face_area_ratio, max_bbox_aspect
+    )
+    if not filtered:
+        return []
+
+    attach_embeddings(app, image_bgr, filtered)
+    return filtered
+
+def detect_reference_faces_with_fallback(
+    app: FaceAnalysis,
+    image_bgr: np.ndarray,
+    detect_passes: Sequence[DetectPass],
+    args: argparse.Namespace,
+) -> List[Face]:
+    faces = detect_faces_with_strategy(
+        app=app,
+        image_bgr=image_bgr,
+        detect_passes=detect_passes,
+        detect_mode=args.det_mode,
+        max_faces_per_image=args.max_faces_per_image,
+        dedupe_iou=args.dedupe_iou,
+        min_face_area_ratio=args.min_face_area_ratio,
+        max_bbox_aspect=args.max_bbox_aspect,
+    )
+    if faces:
+        return faces
+
+    seen_sizes = set()
+    ref_low_passes: List[DetectPass] = []
+    for detect_pass in detect_passes:
+        if detect_pass.input_size in seen_sizes:
+            continue
+        seen_sizes.add(detect_pass.input_size)
+        ref_low_passes.append(
+            DetectPass(
+                name=f"ref_low_{detect_pass.input_size[0]}x{detect_pass.input_size[1]}",
+                input_size=detect_pass.input_size,
+                det_thresh=args.reference_det_thresh,
+                flip=False,
+            )
+        )
+    if not ref_low_passes:
+        ref_low_passes.append(
+            DetectPass(
+                name="ref_low_640x640",
+                input_size=(640, 640),
+                det_thresh=args.reference_det_thresh,
+                flip=False,
+            )
+        )
+
+    faces = detect_faces_with_strategy(
+        app=app,
+        image_bgr=image_bgr,
+        detect_passes=ref_low_passes,
+        detect_mode="recall",
+        max_faces_per_image=args.max_faces_per_image,
+        dedupe_iou=args.dedupe_iou,
+        min_face_area_ratio=args.min_face_area_ratio,
+        max_bbox_aspect=args.max_bbox_aspect,
+    )
+    if faces:
+        return faces
+
+    height, width = image_bgr.shape[:2]
+    if min(height, width) > args.reference_small_side_threshold:
+        return []
+
+    for ratio in args.reference_pad_ratios:
+        pad = int(max(height, width) * ratio)
+        if pad <= 0:
+            continue
+        padded = cv2.copyMakeBorder(
+            image_bgr,
+            pad,
+            pad,
+            pad,
+            pad,
+            cv2.BORDER_CONSTANT,
+            value=(0, 0, 0),
+        )
+        faces = detect_faces_with_strategy(
+            app=app,
+            image_bgr=padded,
+            detect_passes=ref_low_passes,
+            detect_mode="recall",
+            max_faces_per_image=args.max_faces_per_image,
+            dedupe_iou=args.dedupe_iou,
+            min_face_area_ratio=args.min_face_area_ratio,
+            max_bbox_aspect=args.max_bbox_aspect,
+        )
+        if faces:
+            for face in faces:
+                old_name = getattr(face, "detect_pass", "unknown")
+                face.detect_pass = f"ref_pad_{ratio:.2f}:{old_name}"
+            return faces
+    return []
+
+def init_model(
+    model_pack: str,
+    model_root: str,
+    first_det_size: Tuple[int, int],
+    det_thresh: float,
+    cuda_device_id: Optional[int] = None,
+    allow_cpu_fallback: bool = True,
+) -> FaceAnalysis:
+    available = ort.get_available_providers()
+    use_cuda = cuda_device_id is not None and "CUDAExecutionProvider" in available
+
+    if use_cuda:
+        device_id = int(cuda_device_id if cuda_device_id is not None else 0)
+        providers: List[Any] = [
+            (
+                "CUDAExecutionProvider",
+                {
+                    "device_id": str(device_id),
+                },
+            )
+        ]
+        if allow_cpu_fallback:
+            providers.append("CPUExecutionProvider")
+        ctx_id = device_id
+    else:
+        if "CPUExecutionProvider" not in available:
+            raise RuntimeError("CPUExecutionProvider is not available")
+        providers = ["CPUExecutionProvider"]
+        ctx_id = -1
+
+    app = FaceAnalysis(
+        name=model_pack,
+        root=model_root,
+        providers=providers,
+        allowed_modules=["detection", "recognition"],
+    )
+    app.prepare(ctx_id=ctx_id, det_size=first_det_size, det_thresh=det_thresh)
+    return app
+
+def get_active_providers(app: FaceAnalysis) -> List[str]:
+    try:
+        session = app.det_model.session
+        providers = session.get_providers()
+        return [str(item) for item in providers]
+    except Exception:
+        return []
+
+def compute_pose_features(
+    keypoints: Optional[np.ndarray],
+) -> Tuple[Optional[float], Optional[float], Optional[float], Optional[str]]:
+    if keypoints is None:
+        return None, None, None, None
+    kps = np.asarray(keypoints, dtype=np.float32)
+    if kps.ndim != 2 or kps.shape[0] < 5 or kps.shape[1] < 2:
+        return None, None, None, None
+
+    left_eye = kps[0]
+    right_eye = kps[1]
+    nose = kps[2]
+    mouth_left = kps[3]
+    mouth_right = kps[4]
+
+    eye_dx = float(right_eye[0] - left_eye[0])
+    eye_dy = float(right_eye[1] - left_eye[1])
+    roll_deg = float(np.degrees(np.arctan2(eye_dy, eye_dx)))
+
+    eye_mid = (left_eye + right_eye) / 2.0
+    mouth_mid = (mouth_left + mouth_right) / 2.0
+
+    eye_distance = max(float(np.linalg.norm(right_eye - left_eye)), 1e-6)
+    vertical_span = max(float(mouth_mid[1] - eye_mid[1]), 1e-6)
+
+    yaw_proxy = float((nose[0] - eye_mid[0]) / eye_distance)
+    pitch_proxy = float((nose[1] - ((eye_mid[1] + mouth_mid[1]) / 2.0)) / vertical_span)
+
+    abs_yaw = abs(yaw_proxy)
+    if abs_yaw <= 0.20:
+        pose_bucket = "FRONTAL"
+    elif abs_yaw <= 0.50:
+        pose_bucket = "HALF_PROFILE"
+    else:
+        pose_bucket = "PROFILE"
+    return roll_deg, yaw_proxy, pitch_proxy, pose_bucket
+
+# -----------------------------------------------------------------------------
+# Parquet Schemas / Sinks
+# -----------------------------------------------------------------------------
+
+def get_result_schema() -> "pa.Schema":
+    if pa is None:
+        raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
+    return pa.schema(
+        [
+            pa.field("run_id", pa.string()),
+            pa.field("run_utc", pa.string()),
+            pa.field("run_mode", pa.string()),
+            pa.field("run_date", pa.string()),
+            pa.field("task_key", pa.string()),
+            pa.field("model_pack", pa.string()),
+            pa.field("reference_id", pa.string()),
+            pa.field("reference_image_path", pa.string()),
+            pa.field("reference_status", pa.string()),
+            pa.field("reference_det_score", pa.float32()),
+            pa.field("reference_image_count", pa.int32()),
+            pa.field("reference_valid_count", pa.int32()),
+            pa.field("post_id", pa.string()),
+            pa.field("post_bucket", pa.int32()),
+            pa.field("pair_id", pa.string()),
+            pa.field("post_image_id", pa.string()),
+            pa.field("post_image_path", pa.string()),
+            pa.field("image_width", pa.int32()),
+            pa.field("image_height", pa.int32()),
+            pa.field("det_face_count", pa.int32()),
+            pa.field("selected_face_index", pa.int32()),
+            pa.field("detect_pass", pa.string()),
+            pa.field("detect_size", pa.string()),
+            pa.field("detect_flip", pa.bool_()),
+            pa.field("det_score", pa.float32()),
+            pa.field("bbox_x1", pa.float32()),
+            pa.field("bbox_y1", pa.float32()),
+            pa.field("bbox_x2", pa.float32()),
+            pa.field("bbox_y2", pa.float32()),
+            pa.field("bbox_x1_norm", pa.float32()),
+            pa.field("bbox_y1_norm", pa.float32()),
+            pa.field("bbox_x2_norm", pa.float32()),
+            pa.field("bbox_y2_norm", pa.float32()),
+            pa.field("similarity", pa.float32()),
+            pa.field("similarity_agg_mode", pa.string()),
+            pa.field("best_reference_image_path", pa.string()),
+            pa.field("best_reference_det_score", pa.float32()),
+            pa.field("pose_roll_deg", pa.float32()),
+            pa.field("pose_yaw_proxy", pa.float32()),
+            pa.field("pose_pitch_proxy", pa.float32()),
+            pa.field("pose_bucket", pa.string()),
+            pa.field("decision", pa.string()),
+            pa.field("match_threshold", pa.float32()),
+            pa.field("suspect_threshold", pa.float32()),
+            pa.field("det_thresh", pa.float32()),
+            pa.field("det_thresh_fallback", pa.float32()),
+            pa.field("error_code", pa.string()),
+            pa.field("error_message", pa.string()),
+        ]
+    )
+
+def get_cache_schema() -> "pa.Schema":
+    if pa is None:
+        raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
+    return pa.schema(
+        [
+            pa.field("run_id", pa.string()),
+            pa.field("run_utc", pa.string()),
+            pa.field("run_mode", pa.string()),
+            pa.field("run_date", pa.string()),
+            pa.field("task_key", pa.string()),
+            pa.field("post_id", pa.string()),
+            pa.field("post_bucket", pa.int32()),
+            pa.field("post_image_id", pa.string()),
+            pa.field("post_image_path", pa.string()),
+            pa.field("image_width", pa.int32()),
+            pa.field("image_height", pa.int32()),
+            pa.field("row_type", pa.string()),
+            pa.field("image_status", pa.string()),
+            pa.field("det_face_count", pa.int32()),
+            pa.field("selected_face_index", pa.int32()),
+            pa.field("detect_pass", pa.string()),
+            pa.field("detect_size", pa.string()),
+            pa.field("detect_flip", pa.bool_()),
+            pa.field("det_score", pa.float32()),
+            pa.field("bbox_x1", pa.float32()),
+            pa.field("bbox_y1", pa.float32()),
+            pa.field("bbox_x2", pa.float32()),
+            pa.field("bbox_y2", pa.float32()),
+            pa.field("bbox_x1_norm", pa.float32()),
+            pa.field("bbox_y1_norm", pa.float32()),
+            pa.field("bbox_x2_norm", pa.float32()),
+            pa.field("bbox_y2_norm", pa.float32()),
+            pa.field("embedding", pa.list_(pa.float32())),
+            pa.field("pose_roll_deg", pa.float32()),
+            pa.field("pose_yaw_proxy", pa.float32()),
+            pa.field("pose_pitch_proxy", pa.float32()),
+            pa.field("pose_bucket", pa.string()),
+            pa.field("error_code", pa.string()),
+            pa.field("error_message", pa.string()),
+        ]
+    )
+
+class RollingParquetSink:
+    def __init__(
+        self,
+        output_dir: Path,
+        file_prefix: str,
+        schema: "pa.Schema",
+        flush_rows: int,
+        max_rows_per_file: int,
+        max_file_mb: int,
+        row_group_size: int,
+        compression: str,
+    ) -> None:
+        if pa is None or pq is None:
+            raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
+
+        self.output_dir = output_dir
+        self.file_prefix = file_prefix
+        self.schema = schema
+        self.flush_rows = max(1, flush_rows)
+        self.max_rows_per_file = max(1, max_rows_per_file)
+        self.max_file_bytes = max(1, max_file_mb) * 1024 * 1024
+        self.row_group_size = max(1, row_group_size)
+        self.compression = compression
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+
+        self._field_names = [field.name for field in self.schema]
+        self._buffer: List[dict] = []
+        self._writer = None
+        self._tmp_path: Optional[Path] = None
+        self._final_path: Optional[Path] = None
+        self._part_index = 1
+        self._current_rows = 0
+        self._current_bytes = 0
+        self._files: List[str] = []
+
+    def _normalize_row(self, row: dict) -> dict:
+        return {name: row.get(name) for name in self._field_names}
+
+    def write_row(self, row: dict) -> None:
+        self._buffer.append(self._normalize_row(row))
+        if len(self._buffer) >= self.flush_rows:
+            self.flush()
+
+    def write_rows(self, rows: Sequence[dict]) -> None:
+        for row in rows:
+            self.write_row(row)
+
+    def _open_writer(self) -> None:
+        if self._writer is not None:
+            return
+        file_name = f"{self.file_prefix}_part_{self._part_index:06d}.parquet"
+        final_path = self.output_dir / file_name
+        tmp_path = self.output_dir / f"{file_name}.tmp"
+        self._tmp_path = tmp_path
+        self._final_path = final_path
+        self._writer = pq.ParquetWriter(
+            str(tmp_path),
+            self.schema,
+            compression=self.compression,
+        )
+        self._current_rows = 0
+        self._current_bytes = 0
+
+    def _should_rotate(self) -> bool:
+        if self._writer is None:
+            return False
+        if self._current_rows >= self.max_rows_per_file:
+            return True
+        if self._current_bytes >= self.max_file_bytes:
+            return True
+        return False
+
+    def _finalize_writer(self) -> None:
+        if self._writer is None:
+            return
+
+        self._writer.close()
+        self._writer = None
+
+        if self._tmp_path is None or self._final_path is None:
+            raise RuntimeError("Invalid sink state while finalizing writer")
+
+        os.replace(str(self._tmp_path), str(self._final_path))
+        self._files.append(self._final_path.name)
+
+        self._tmp_path = None
+        self._final_path = None
+        self._part_index += 1
+        self._current_rows = 0
+        self._current_bytes = 0
+
+    def flush(self) -> None:
+        if not self._buffer:
+            return
+        table = pa.Table.from_pylist(self._buffer, schema=self.schema)
+        self._open_writer()
+        self._writer.write_table(table, row_group_size=self.row_group_size)
+        self._current_rows += len(self._buffer)
+        self._current_bytes += int(table.nbytes)
+        self._buffer.clear()
+        if self._should_rotate():
+            self._finalize_writer()
+
+    def _write_manifest(self) -> None:
+        files_on_disk = sorted(
+            path.name
+            for path in self.output_dir.glob("*.parquet")
+            if path.is_file() and not path.name.endswith(".tmp")
+        )
+        manifest = {
+            "created_utc": now_utc_iso(),
+            "files": files_on_disk,
+            "file_count": len(files_on_disk),
+        }
+        path = self.output_dir / "_manifest.json"
+        with open(path, "w", encoding="utf-8") as fp:
+            json.dump(manifest, fp, ensure_ascii=False, indent=2)
+
+    def close(self) -> None:
+        self.flush()
+        self._finalize_writer()
+        self._write_manifest()
+
+class PartitionedRollingParquetSink:
+    def __init__(
+        self,
+        base_dir: Path,
+        file_prefix: str,
+        schema: "pa.Schema",
+        flush_rows: int,
+        max_rows_per_file: int,
+        max_file_mb: int,
+        row_group_size: int,
+        compression: str,
+        max_open_partitions: int,
+    ) -> None:
+        self.base_dir = base_dir
+        self.file_prefix = file_prefix
+        self.schema = schema
+        self.flush_rows = flush_rows
+        self.max_rows_per_file = max_rows_per_file
+        self.max_file_mb = max_file_mb
+        self.row_group_size = row_group_size
+        self.compression = compression
+        self.max_open_partitions = max(1, max_open_partitions)
+
+        self.base_dir.mkdir(parents=True, exist_ok=True)
+        self._sinks: "OrderedDict[str, RollingParquetSink]" = OrderedDict()
+
+    def _open_sink(self, partition_key: str) -> RollingParquetSink:
+        sink = self._sinks.get(partition_key)
+        if sink is not None:
+            self._sinks.move_to_end(partition_key)
+            return sink
+
+        if len(self._sinks) >= self.max_open_partitions:
+            old_key, old_sink = self._sinks.popitem(last=False)
+            old_sink.close()
+            del old_key
+
+        partition_dir = self.base_dir / partition_key
+        sink = RollingParquetSink(
+            output_dir=partition_dir,
+            file_prefix=self.file_prefix,
+            schema=self.schema,
+            flush_rows=self.flush_rows,
+            max_rows_per_file=self.max_rows_per_file,
+            max_file_mb=self.max_file_mb,
+            row_group_size=self.row_group_size,
+            compression=self.compression,
+        )
+        self._sinks[partition_key] = sink
+        return sink
+
+    def write_row(self, row: dict, partition_key: str) -> None:
+        sink = self._open_sink(partition_key)
+        sink.write_row(row)
+
+    def close(self) -> None:
+        for sink in self._sinks.values():
+            sink.close()
+        self._sinks.clear()
+
+# -----------------------------------------------------------------------------
+# SQLite State
+# -----------------------------------------------------------------------------
+
+class SQLiteStateStore:
+    def __init__(self, db_path: Path) -> None:
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(str(db_path), timeout=30.0, isolation_level=None)
+        self.conn.execute("PRAGMA journal_mode=WAL")
+        self.conn.execute("PRAGMA synchronous=NORMAL")
+        self.conn.execute("PRAGMA temp_store=MEMORY")
+        self.conn.execute("PRAGMA busy_timeout=5000")
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS task_state (
+                stage TEXT NOT NULL,
+                task_key TEXT NOT NULL,
+                status TEXT NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                updated_at TEXT NOT NULL,
+                error_code TEXT,
+                error_message TEXT,
+                PRIMARY KEY (stage, task_key)
+            )
+            """
+        )
+        self.conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS run_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """
+        )
+
+    def reset(self) -> None:
+        self.conn.execute("DELETE FROM task_state")
+        self.conn.execute("DELETE FROM run_meta")
+
+    def get_meta(self, key: str) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT value FROM run_meta WHERE key = ?",
+            (key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row[0])
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.conn.execute(
+            "REPLACE INTO run_meta(key, value) VALUES (?, ?)",
+            (key, value),
+        )
+
+    def task_status(self, stage: str, task_key: str) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT status FROM task_state WHERE stage = ? AND task_key = ?",
+            (stage, task_key),
+        ).fetchone()
+        if row is None:
+            return None
+        return str(row[0])
+
+    def recover_stale_running(self, stage: str, stale_seconds: int) -> int:
+        cutoff = (datetime.now(timezone.utc) - timedelta(seconds=stale_seconds)).isoformat()
+        cur = self.conn.execute(
+            """
+            UPDATE task_state
+               SET status = 'pending', updated_at = ?
+             WHERE stage = ? AND status = 'running' AND updated_at < ?
+            """,
+            (now_utc_iso(), stage, cutoff),
+        )
+        return int(cur.rowcount or 0)
+
+    def claim_task(self, stage: str, task_key: str, max_retries: int) -> bool:
+        with self.conn:
+            row = self.conn.execute(
+                "SELECT status, attempts FROM task_state WHERE stage = ? AND task_key = ?",
+                (stage, task_key),
+            ).fetchone()
+
+            now_text = now_utc_iso()
+            if row is None:
+                self.conn.execute(
+                    """
+                    INSERT INTO task_state(stage, task_key, status, attempts, updated_at)
+                    VALUES (?, ?, 'running', 1, ?)
+                    """,
+                    (stage, task_key, now_text),
+                )
+                return True
+
+            status = str(row[0])
+            attempts = int(row[1])
+
+            if status == "done":
+                return False
+            if status == "running":
+                return False
+            if status == "failed" and attempts >= max_retries:
+                return False
+
+            self.conn.execute(
+                """
+                UPDATE task_state
+                   SET status = 'running',
+                       attempts = ?,
+                       updated_at = ?,
+                       error_code = NULL,
+                       error_message = NULL
+                 WHERE stage = ? AND task_key = ?
+                """,
+                (attempts + 1, now_text, stage, task_key),
+            )
+            return True
+
+    def mark_done(self, stage: str, task_key: str) -> None:
+        self.conn.execute(
+            """
+            UPDATE task_state
+               SET status = 'done', updated_at = ?, error_code = NULL, error_message = NULL
+             WHERE stage = ? AND task_key = ?
+            """,
+            (now_utc_iso(), stage, task_key),
+        )
+
+    def mark_failed(
+        self,
+        stage: str,
+        task_key: str,
+        error_code: str,
+        error_message: str,
+    ) -> None:
+        self.conn.execute(
+            """
+            UPDATE task_state
+               SET status = 'failed', updated_at = ?, error_code = ?, error_message = ?
+             WHERE stage = ? AND task_key = ?
+            """,
+            (now_utc_iso(), error_code, error_message[:2000], stage, task_key),
+        )
+
+    def stage_counts(self, stage: str) -> Dict[str, int]:
+        rows = self.conn.execute(
+            "SELECT status, COUNT(*) FROM task_state WHERE stage = ? GROUP BY status",
+            (stage,),
+        ).fetchall()
+        result: Dict[str, int] = {}
+        for status, count in rows:
+            result[str(status)] = int(count)
+        return result
+
+    def close(self) -> None:
+        self.conn.close()
+
+# -----------------------------------------------------------------------------
+# Reference Embedding Prep
+# -----------------------------------------------------------------------------
+
+def load_reference_embeddings(
+    app: FaceAnalysis,
+    references: Dict[str, List[str]],
+    base_dir: Path,
+    detect_passes: Sequence[DetectPass],
+    args: argparse.Namespace,
+) -> Dict[str, ReferenceInfo]:
+    result: Dict[str, ReferenceInfo] = {}
+    total_refs = len(references)
+    print(f"[DEBUG] Loading {total_refs} reference embeddings...")
+
+    for ref_idx, (reference_id, raw_paths) in enumerate(sorted(references.items()), 1):
+        if ref_idx % 100 == 0:
+            print(f"[DEBUG] Processing reference {ref_idx}/{total_refs}: {reference_id}")
+        resolved_paths = [str(resolve_path(path_text, base_dir)) for path_text in raw_paths]
+        info = ReferenceInfo(
+            reference_id=reference_id,
+            raw_paths=list(raw_paths),
+            resolved_paths=resolved_paths,
+            valid_image_paths=[],
+            valid_det_scores=[],
+            embedding_matrix=None,
+            embedding_norms=None,
+            status="ERROR",
+            error_message="",
+        )
+
+        embeddings: List[np.ndarray] = []
+        read_error_count = 0
+        no_face_count = 0
+        no_embedding_count = 0
+
+        for resolved in resolved_paths:
+            image = cv2.imread(resolved)
+            if image is None:
+                read_error_count += 1
+                continue
+
+            faces = detect_reference_faces_with_fallback(
+                app=app,
+                image_bgr=image,
+                detect_passes=detect_passes,
+                args=args,
+            )
+            if not faces:
+                no_face_count += 1
+                continue
+
+            best_face = max(
+                faces,
+                key=lambda face: float(getattr(face, "det_score", 0.0) or 0.0),
+            )
+            embedding = getattr(best_face, "embedding", None)
+            if embedding is None:
+                no_embedding_count += 1
+                continue
+
+            embeddings.append(embedding.astype(np.float32))
+            info.valid_image_paths.append(resolved)
+            info.valid_det_scores.append(
+                float(getattr(best_face, "det_score", 0.0) or 0.0)
+            )
+
+        total_images = len(resolved_paths)
+        if embeddings:
+            matrix = np.stack(embeddings, axis=0).astype(np.float32)
+            info.embedding_matrix = matrix
+            info.embedding_norms = np.linalg.norm(matrix, axis=1).astype(np.float32)
+            info.status = "OK"
+        elif total_images == 0:
+            info.status = "NO_REFERENCE_IMAGES"
+            info.error_message = "no reference images found for this reference_id"
+        else:
+            info.status = "REFERENCE_INVALID"
+            info.error_message = (
+                "no valid embedding from reference images "
+                f"(total={total_images}, read_error={read_error_count}, "
+                f"no_face={no_face_count}, no_embedding={no_embedding_count})"
+            )
+            if read_error_count == total_images:
+                info.status = "IMAGE_READ_ERROR"
+            elif read_error_count + no_face_count == total_images:
+                info.status = "NO_FACE"
+            elif read_error_count + no_face_count + no_embedding_count == total_images:
+                info.status = "NO_EMBEDDING"
+
+        result[reference_id] = info
+
+    ok_count = sum(1 for item in result.values() if item.status == "OK")
+    error_count = total_refs - ok_count
+    print(f"[DEBUG] Reference loading complete: {ok_count}/{total_refs} OK, {error_count} errors")
+    return result
+
+# -----------------------------------------------------------------------------
+# Row Builders
+# -----------------------------------------------------------------------------
+
+def make_result_base_row(
+    run_ctx: RunContext,
+    args: argparse.Namespace,
+    model_pack: str,
+    task_key: str,
+    reference: ReferenceInfo,
+    post_id: str,
+    post_bucket: int,
+    image_id: Optional[str],
+    image_path: Optional[str],
+    image_width: Optional[int],
+    image_height: Optional[int],
+    det_face_count: int,
+) -> dict:
+    return {
+        "run_id": run_ctx.run_id,
+        "run_utc": run_ctx.run_utc,
+        "run_mode": args.run_mode,
+        "run_date": run_ctx.run_date,
+        "task_key": task_key,
+        "model_pack": model_pack,
+        "reference_id": reference.reference_id,
+        "reference_image_path": reference.canonical_path,
+        "reference_status": reference.status,
+        "reference_det_score": reference.best_det_score,
+        "reference_image_count": int(reference.image_count),
+        "reference_valid_count": int(reference.valid_count),
+        "post_id": post_id,
+        "post_bucket": int(post_bucket),
+        "pair_id": f"{reference.reference_id}::{post_id}",
+        "post_image_id": image_id,
+        "post_image_path": image_path,
+        "image_width": image_width,
+        "image_height": image_height,
+        "det_face_count": int(det_face_count),
+        "selected_face_index": None,
+        "detect_pass": None,
+        "detect_size": None,
+        "detect_flip": None,
+        "det_score": None,
+        "bbox_x1": None,
+        "bbox_y1": None,
+        "bbox_x2": None,
+        "bbox_y2": None,
+        "bbox_x1_norm": None,
+        "bbox_y1_norm": None,
+        "bbox_x2_norm": None,
+        "bbox_y2_norm": None,
+        "similarity": None,
+        "similarity_agg_mode": args.reference_agg,
+        "best_reference_image_path": None,
+        "best_reference_det_score": None,
+        "pose_roll_deg": None,
+        "pose_yaw_proxy": None,
+        "pose_pitch_proxy": None,
+        "pose_bucket": None,
+        "decision": None,
+        "match_threshold": float(args.match_threshold),
+        "suspect_threshold": float(args.suspect_threshold),
+        "det_thresh": float(args.det_thresh),
+        "det_thresh_fallback": float(args.det_thresh_fallback),
+        "error_code": None,
+        "error_message": None,
+    }
+
+def make_cache_image_row(
+    run_ctx: RunContext,
+    args: argparse.Namespace,
+    task: ImageTask,
+    post_bucket: int,
+    resolved_path: str,
+    image_width: Optional[int],
+    image_height: Optional[int],
+    image_status: str,
+    det_face_count: int,
+    error_code: Optional[str],
+    error_message: Optional[str],
+) -> dict:
+    return {
+        "run_id": run_ctx.run_id,
+        "run_utc": run_ctx.run_utc,
+        "run_mode": args.run_mode,
+        "run_date": run_ctx.run_date,
+        "task_key": task.task_key,
+        "post_id": task.post_id,
+        "post_bucket": int(post_bucket),
+        "post_image_id": task.image_id,
+        "post_image_path": resolved_path,
+        "image_width": image_width,
+        "image_height": image_height,
+        "row_type": "image",
+        "image_status": image_status,
+        "det_face_count": int(det_face_count),
+        "selected_face_index": None,
+        "detect_pass": None,
+        "detect_size": None,
+        "detect_flip": None,
+        "det_score": None,
+        "bbox_x1": None,
+        "bbox_y1": None,
+        "bbox_x2": None,
+        "bbox_y2": None,
+        "bbox_x1_norm": None,
+        "bbox_y1_norm": None,
+        "bbox_x2_norm": None,
+        "bbox_y2_norm": None,
+        "embedding": None,
+        "pose_roll_deg": None,
+        "pose_yaw_proxy": None,
+        "pose_pitch_proxy": None,
+        "pose_bucket": None,
+        "error_code": error_code,
+        "error_message": error_message,
+    }
+
+def make_cache_face_row(
+    run_ctx: RunContext,
+    args: argparse.Namespace,
+    task: ImageTask,
+    post_bucket: int,
+    resolved_path: str,
+    image_width: int,
+    image_height: int,
+    det_face_count: int,
+    face_index: int,
+    face: Face,
+) -> Optional[dict]:
+    embedding = getattr(face, "embedding", None)
+    if embedding is None:
+        return None
+    bbox = np.asarray(getattr(face, "bbox", None), dtype=np.float32)
+    if bbox.shape[0] < 4:
+        return None
+
+    x1n, y1n, x2n, y2n = normalize_bbox(bbox, image_width, image_height)
+    kps = getattr(face, "kps", None)
+    roll_deg, yaw_proxy, pitch_proxy, pose_bucket = compute_pose_features(kps)
+
+    return {
+        "run_id": run_ctx.run_id,
+        "run_utc": run_ctx.run_utc,
+        "run_mode": args.run_mode,
+        "run_date": run_ctx.run_date,
+        "task_key": task.task_key,
+        "post_id": task.post_id,
+        "post_bucket": int(post_bucket),
+        "post_image_id": task.image_id,
+        "post_image_path": resolved_path,
+        "image_width": int(image_width),
+        "image_height": int(image_height),
+        "row_type": "face",
+        "image_status": "OK",
+        "det_face_count": int(det_face_count),
+        "selected_face_index": int(face_index),
+        "detect_pass": getattr(face, "detect_pass", None),
+        "detect_size": getattr(face, "detect_size", None),
+        "detect_flip": bool(getattr(face, "detect_flip", False)),
+        "det_score": float(getattr(face, "det_score", 0.0) or 0.0),
+        "bbox_x1": float(bbox[0]),
+        "bbox_y1": float(bbox[1]),
+        "bbox_x2": float(bbox[2]),
+        "bbox_y2": float(bbox[3]),
+        "bbox_x1_norm": x1n,
+        "bbox_y1_norm": y1n,
+        "bbox_x2_norm": x2n,
+        "bbox_y2_norm": y2n,
+        "embedding": embedding.astype(np.float32).tolist(),
+        "pose_roll_deg": roll_deg,
+        "pose_yaw_proxy": yaw_proxy,
+        "pose_pitch_proxy": pitch_proxy,
+        "pose_bucket": pose_bucket,
+        "error_code": None,
+        "error_message": None,
+    }
+
+# -----------------------------------------------------------------------------
+# Compare Logic (from cache faces)
+# -----------------------------------------------------------------------------
+
+def compare_reference_with_cached_faces(
+    reference: ReferenceInfo,
+    cached_faces: Sequence[dict],
+    image_shape: Tuple[int, int],
+    args: argparse.Namespace,
+    base_row: dict,
+) -> List[dict]:
+    if (
+        reference.embedding_matrix is None
+        or reference.embedding_norms is None
+        or reference.embedding_matrix.shape[0] == 0
+    ):
+        row = dict(base_row)
+        row["decision"] = "REFERENCE_INVALID"
+        row["error_code"] = "REFERENCE_INVALID"
+        row["error_message"] = reference.error_message
+        return [row]
+
+    if not cached_faces:
+        row = dict(base_row)
+        row["decision"] = "NO_FACE"
+        return [row]
+
+    rows: List[dict] = []
+    scored_faces: List[Tuple[dict, float, int]] = []
+
+    reference_embeddings = reference.embedding_matrix
+    reference_norms = reference.embedding_norms
+
+    for face_row in cached_faces:
+        embedding_values = face_row.get("embedding")
+        if not embedding_values:
+            continue
+        face_embedding = np.asarray(embedding_values, dtype=np.float32)
+        if face_embedding.ndim != 1:
+            continue
+        face_norm = float(norm(face_embedding))
+        if face_norm <= 0:
+            continue
+
+        denom = reference_norms * face_norm
+        valid = denom > 0
+        if not np.any(valid):
+            continue
+
+        dots = reference_embeddings @ face_embedding
+        similarities = np.full(reference_embeddings.shape[0], -1.0, dtype=np.float32)
+        similarities[valid] = dots[valid] / denom[valid]
+        best_ref_idx = int(np.argmax(similarities))
+
+        if args.reference_agg == "mean":
+            agg_sim = float(np.mean(similarities[valid]))
+        else:
+            agg_sim = float(np.max(similarities))
+
+        scored_faces.append((face_row, agg_sim, best_ref_idx))
+
+    if not scored_faces:
+        row = dict(base_row)
+        row["decision"] = "NO_EMBEDDING"
+        row["error_code"] = "NO_EMBEDDING"
+        row["error_message"] = "no valid face embedding found in cache"
+        return [row]
+
+    if args.emit_all_faces:
+        picked = scored_faces
+    else:
+        picked = [max(scored_faces, key=lambda item: item[1])]
+
+    image_height, image_width = image_shape
+    for face_row, similarity, best_ref_idx in picked:
+        row = dict(base_row)
+        row["selected_face_index"] = face_row.get("selected_face_index")
+        row["detect_pass"] = face_row.get("detect_pass")
+        row["detect_size"] = face_row.get("detect_size")
+        row["detect_flip"] = face_row.get("detect_flip")
+        row["det_score"] = face_row.get("det_score")
+
+        bbox = np.array(
+            [
+                face_row.get("bbox_x1"),
+                face_row.get("bbox_y1"),
+                face_row.get("bbox_x2"),
+                face_row.get("bbox_y2"),
+            ],
+            dtype=np.float32,
+        )
+        if np.any(np.isnan(bbox)):
+            continue
+
+        row["bbox_x1"] = float(bbox[0])
+        row["bbox_y1"] = float(bbox[1])
+        row["bbox_x2"] = float(bbox[2])
+        row["bbox_y2"] = float(bbox[3])
+        x1n, y1n, x2n, y2n = normalize_bbox(bbox, image_width, image_height)
+        row["bbox_x1_norm"] = x1n
+        row["bbox_y1_norm"] = y1n
+        row["bbox_x2_norm"] = x2n
+        row["bbox_y2_norm"] = y2n
+
+        row["similarity"] = float(similarity)
+        row["best_reference_image_path"] = reference.valid_image_paths[best_ref_idx]
+        row["best_reference_det_score"] = float(reference.valid_det_scores[best_ref_idx])
+
+        row["pose_roll_deg"] = face_row.get("pose_roll_deg")
+        row["pose_yaw_proxy"] = face_row.get("pose_yaw_proxy")
+        row["pose_pitch_proxy"] = face_row.get("pose_pitch_proxy")
+        row["pose_bucket"] = face_row.get("pose_bucket")
+
+        row["decision"] = decision_from_similarity(
+            float(similarity), args.match_threshold, args.suspect_threshold
+        )
+        rows.append(row)
+
+    if not rows:
+        row = dict(base_row)
+        row["decision"] = "NO_EMBEDDING"
+        row["error_code"] = "NO_EMBEDDING"
+        row["error_message"] = "no valid face rows could be materialized"
+        return [row]
+    return rows
+
+# -----------------------------------------------------------------------------
+# Cache Stage
+# -----------------------------------------------------------------------------
+
+def run_cache_stage(
+    args: argparse.Namespace,
+    run_ctx: RunContext,
+    state: SQLiteStateStore,
+    base_dir: Path,
+    detect_passes: Sequence[DetectPass],
+    tasks: Sequence[ImageTask],
+) -> dict:
+    def split_tasks_for_devices(
+        claimable_tasks: Sequence[ImageTask],
+        worker_devices: Sequence[Optional[int]],
+        strategy: str,
+    ) -> List[Tuple[Optional[int], List[ImageTask]]]:
+        assignments: List[Tuple[Optional[int], List[ImageTask]]] = [
+            (device_id, []) for device_id in worker_devices
+        ]
+        if not assignments:
+            return assignments
+
+        if strategy == "post-hash":
+            for task in claimable_tasks:
+                index = stable_post_bucket(task.post_id, len(assignments))
+                assignments[index][1].append(task)
+        else:
+            for index, task in enumerate(claimable_tasks):
+                assignments[index % len(assignments)][1].append(task)
+        return assignments
+
+    def process_cache_task_with_app(
+        app: FaceAnalysis,
+        task: ImageTask,
+    ) -> CacheTaskResult:
+        post_bucket = stable_post_bucket(task.post_id, args.cache_bucket_count)
+        partition_key = f"post_bucket/{post_bucket:04d}"
+
+        try:
+            resolved_path = resolve_path(task.image_path, base_dir)
+            image = cv2.imread(str(resolved_path))
+            if image is None:
+                status_value = "IMAGE_READ_ERROR"
+                image_row = make_cache_image_row(
+                    run_ctx=run_ctx,
+                    args=args,
+                    task=task,
+                    post_bucket=post_bucket,
+                    resolved_path=str(resolved_path),
+                    image_width=None,
+                    image_height=None,
+                    image_status=status_value,
+                    det_face_count=0,
+                    error_code=status_value,
+                    error_message=f"cannot read image: {resolved_path}",
+                )
+                return CacheTaskResult(
+                    task_key=task.task_key,
+                    partition_key=partition_key,
+                    image_status=status_value,
+                    rows=[image_row],
+                    face_rows=0,
+                    success=True,
+                )
+
+            faces = detect_faces_with_strategy(
+                app=app,
+                image_bgr=image,
+                detect_passes=detect_passes,
+                detect_mode=args.det_mode,
+                max_faces_per_image=args.max_faces_per_image,
+                dedupe_iou=args.dedupe_iou,
+                min_face_area_ratio=args.min_face_area_ratio,
+                max_bbox_aspect=args.max_bbox_aspect,
+            )
+
+            det_face_count = len(faces)
+            face_rows: List[dict] = []
+            for face_index, face in enumerate(faces):
+                row = make_cache_face_row(
+                    run_ctx=run_ctx,
+                    args=args,
+                    task=task,
+                    post_bucket=post_bucket,
+                    resolved_path=str(resolved_path),
+                    image_width=int(image.shape[1]),
+                    image_height=int(image.shape[0]),
+                    det_face_count=det_face_count,
+                    face_index=face_index,
+                    face=face,
+                )
+                if row is not None:
+                    face_rows.append(row)
+
+            if det_face_count == 0:
+                image_status = "NO_FACE"
+            elif not face_rows:
+                image_status = "NO_EMBEDDING"
+            else:
+                image_status = "OK"
+
+            image_row = make_cache_image_row(
+                run_ctx=run_ctx,
+                args=args,
+                task=task,
+                post_bucket=post_bucket,
+                resolved_path=str(resolved_path),
+                image_width=int(image.shape[1]),
+                image_height=int(image.shape[0]),
+                image_status=image_status,
+                det_face_count=det_face_count,
+                error_code=None,
+                error_message=None,
+            )
+
+            rows = [image_row]
+            rows.extend(face_rows)
+            return CacheTaskResult(
+                task_key=task.task_key,
+                partition_key=partition_key,
+                image_status=image_status,
+                rows=rows,
+                face_rows=len(face_rows),
+                success=True,
+            )
+        except Exception as exc:
+            return CacheTaskResult(
+                task_key=task.task_key,
+                partition_key=partition_key,
+                image_status="CACHE_TASK_ERROR",
+                rows=[],
+                face_rows=0,
+                success=False,
+                error_code="CACHE_TASK_ERROR",
+                error_message=str(exc),
+            )
+
+    def cache_worker_loop(
+        worker_id: int,
+        device_id: Optional[int],
+        shard_tasks: Sequence[ImageTask],
+        result_queue: "queue.Queue[dict]",
+    ) -> None:
+        device_label = "cpu" if device_id is None else f"gpu:{device_id}"
+        print(f"[DEBUG] Worker {worker_id} ({device_label}): starting initialization...")
+
+        try:
+            app = init_model(
+                model_pack=args.model_pack,
+                model_root=args.model_root,
+                first_det_size=detect_passes[0].input_size,
+                det_thresh=args.det_thresh,
+                cuda_device_id=device_id,
+                allow_cpu_fallback=True,
+            )
+            if device_id is not None:
+                active_providers = get_active_providers(app)
+                if "CUDAExecutionProvider" not in active_providers:
+                    raise RuntimeError(
+                        f"CUDA not active on gpu:{device_id}, providers={active_providers}"
+                    )
+            print(f"[DEBUG] Worker {worker_id} ({device_label}): model initialized successfully")
+        except Exception as exc:
+            error_message = f"worker init failed on {device_label}: {exc}"
+            print(f"[ERROR] Worker {worker_id} ({device_label}): {error_message}")
+            for task in shard_tasks:
+                post_bucket = stable_post_bucket(task.post_id, args.cache_bucket_count)
+                partition_key = f"post_bucket/{post_bucket:04d}"
+                result_queue.put(
+                    {
+                        "kind": "result",
+                        "result": CacheTaskResult(
+                            task_key=task.task_key,
+                            partition_key=partition_key,
+                            image_status="WORKER_INIT_ERROR",
+                            rows=[],
+                            face_rows=0,
+                            success=False,
+                            error_code="WORKER_INIT_ERROR",
+                            error_message=error_message,
+                        ),
+                    }
+                )
+            result_queue.put(
+                {
+                    "kind": "worker_done",
+                    "worker_id": worker_id,
+                    "device": device_label,
+                }
+            )
+            return
+
+        print(f"[DEBUG] Worker {worker_id} ({device_label}): starting to process {len(shard_tasks)} tasks")
+        for task_idx, task in enumerate(shard_tasks, 1):
+            result = process_cache_task_with_app(app, task)
+            result_queue.put({"kind": "result", "result": result})
+            if task_idx % 100 == 0:
+                print(f"[DEBUG] Worker {worker_id} ({device_label}): processed {task_idx}/{len(shard_tasks)} tasks")
+
+        print(f"[DEBUG] Worker {worker_id} ({device_label}): completed all {len(shard_tasks)} tasks")
+        result_queue.put(
+            {
+                "kind": "worker_done",
+                "worker_id": worker_id,
+                "device": device_label,
+            }
+        )
+
+    stage = "cache"
+    recovered = state.recover_stale_running(stage, args.stale_running_seconds)
+
+    cache_schema = get_cache_schema()
+    cache_sink = PartitionedRollingParquetSink(
+        base_dir=Path(run_ctx.cache_run_dir),
+        file_prefix=f"cache_{run_ctx.run_date}",
+        schema=cache_schema,
+        flush_rows=args.cache_flush_rows,
+        max_rows_per_file=args.cache_max_rows_per_file,
+        max_file_mb=args.cache_max_file_mb,
+        row_group_size=args.cache_row_group_size,
+        compression=args.compression,
+        max_open_partitions=args.max_open_cache_partitions,
+    )
+
+    stats = {
+        "recovered_running": recovered,
+        "tasks_total": len(tasks),
+        "tasks_skipped_done": 0,
+        "tasks_processed": 0,
+        "tasks_failed": 0,
+        "images_processed": 0,
+        "rows_written": 0,
+        "face_rows_written": 0,
+        "image_status_counts": defaultdict(int),
+    }
+
+    start = time.time()
+
+    pending_tasks: List[ImageTask] = []
+    print(f"[DEBUG] Checking task status for {len(tasks)} tasks...")
+    for idx, task in enumerate(tasks, 1):
+        status = state.task_status(stage, task.task_key)
+        if status == "done":
+            stats["tasks_skipped_done"] += 1
+            continue
+        pending_tasks.append(task)
+        if idx % 1000 == 0:
+            print(f"[DEBUG] Checked {idx}/{len(tasks)} tasks, {len(pending_tasks)} pending")
+    print(f"[DEBUG] Task check complete: {len(pending_tasks)} pending, {stats['tasks_skipped_done']} already done")
+
+    pending_tasks.sort(
+        key=lambda task: (
+            stable_post_bucket(task.post_id, args.cache_bucket_count),
+            task.post_id,
+            task.image_id,
+        )
+    )
+
+    claimable_tasks: List[ImageTask] = []
+    print(f"[DEBUG] Claiming {len(pending_tasks)} pending tasks...")
+    for idx, task in enumerate(pending_tasks, 1):
+        if state.claim_task(stage, task.task_key, args.max_retries):
+            claimable_tasks.append(task)
+        else:
+            stats["tasks_skipped_done"] += 1
+        if idx % 1000 == 0:
+            print(f"[DEBUG] Claimed {idx}/{len(pending_tasks)} tasks, {len(claimable_tasks)} claimable")
+    print(f"[DEBUG] Claim complete: {len(claimable_tasks)} claimable tasks")
+
+    if not claimable_tasks:
+        cache_sink.close()
+        elapsed = time.time() - start
+        stats["elapsed_seconds"] = elapsed
+        stats["images_per_second"] = 0.0
+        stats["image_status_counts"] = dict(stats["image_status_counts"])
+        stats["task_state_counts"] = state.stage_counts(stage)
+        stats["gpu_worker_assignments"] = {}
+        return stats
+
+    available = ort.get_available_providers()
+    cuda_available = "CUDAExecutionProvider" in available
+    requested_devices = list(dict.fromkeys(args.gpu_device_ids_list))
+
+    if cuda_available and requested_devices:
+        worker_devices = []
+        for device_id in requested_devices:
+            try:
+                probe_app = init_model(
+                    model_pack=args.model_pack,
+                    model_root=args.model_root,
+                    first_det_size=detect_passes[0].input_size,
+                    det_thresh=args.det_thresh,
+                    cuda_device_id=int(device_id),
+                    allow_cpu_fallback=False,
+                )
+                active_providers = get_active_providers(probe_app)
+                if "CUDAExecutionProvider" not in active_providers:
+                    raise RuntimeError(
+                        f"CUDA not active, providers={active_providers}"
+                    )
+                worker_devices.append(int(device_id))
+            except Exception as exc:
+                print(f"[warn] skip gpu:{device_id} (init failed): {exc}")
+        if not worker_devices:
+            print("[warn] no usable GPU device found, fallback to CPU worker")
+            worker_devices = [None]
+    else:
+        if not cuda_available:
+            print("[warn] CUDAExecutionProvider unavailable, fallback to CPU worker")
+        worker_devices = [None]
+
+    assignments = split_tasks_for_devices(
+        claimable_tasks=claimable_tasks,
+        worker_devices=worker_devices,
+        strategy=args.gpu_task_split,
+    )
+
+    assignment_info = {}
+    for device_id, shard in assignments:
+        label = "cpu" if device_id is None else f"gpu:{device_id}"
+        assignment_info[label] = len(shard)
+
+    print(f"Cache stage device split ({args.gpu_task_split}): {assignment_info}")
+    print(f"[DEBUG] Starting {len(assignments)} cache workers...")
+    print(f"[DEBUG] Total claimable tasks: {len(claimable_tasks)}")
+
+    result_queue: "queue.Queue[dict]" = queue.Queue(maxsize=args.gpu_result_queue_size)
+    workers: List[threading.Thread] = []
+
+    for worker_id, (device_id, shard_tasks) in enumerate(assignments):
+        if not shard_tasks:
+            continue
+        device_label = "cpu" if device_id is None else f"gpu:{device_id}"
+        print(f"[DEBUG] Starting worker {worker_id} ({device_label}): {len(shard_tasks)} tasks")
+        thread = threading.Thread(
+            target=cache_worker_loop,
+            args=(worker_id, device_id, shard_tasks, result_queue),
+            daemon=True,
+            name=f"cache-worker-{worker_id}",
+        )
+        thread.start()
+        workers.append(thread)
+    print(f"[DEBUG] All {len(workers)} cache workers started")
+
+    remaining_workers = len(workers)
+
+    try:
+        while remaining_workers > 0:
+            try:
+                message = result_queue.get(timeout=5)
+            except queue.Empty:
+                alive_workers = sum(1 for worker in workers if worker.is_alive())
+                if alive_workers == 0:
+                    break
+                continue
+            kind = message.get("kind")
+
+            if kind == "worker_done":
+                remaining_workers -= 1
+                continue
+
+            result = message.get("result")
+            if not isinstance(result, CacheTaskResult):
+                continue
+
+            stats["images_processed"] += 1
+
+            if result.success:
+                for row in result.rows:
+                    cache_sink.write_row(row, partition_key=result.partition_key)
+                    stats["rows_written"] += 1
+                stats["face_rows_written"] += result.face_rows
+                stats["image_status_counts"][result.image_status] += 1
+                state.mark_done(stage, result.task_key)
+                stats["tasks_processed"] += 1
+            else:
+                state.mark_failed(
+                    stage,
+                    result.task_key,
+                    result.error_code or "CACHE_TASK_ERROR",
+                    result.error_message or "cache task failed",
+                )
+                stats["tasks_failed"] += 1
+
+            if (
+                args.log_every_images > 0
+                and stats["images_processed"] % args.log_every_images == 0
+            ):
+                elapsed = time.time() - start
+                speed = stats["images_processed"] / max(elapsed, 1e-6)
+                eta_seconds = (len(claimable_tasks) - stats["images_processed"]) / max(speed, 0.01)
+                eta_str = f"{eta_seconds/60:.1f}min" if eta_seconds < 3600 else f"{eta_seconds/3600:.1f}h"
+                progress_pct = 100.0 * stats["images_processed"] / max(len(claimable_tasks), 1)
+                print(
+                    f"[cache-progress] {progress_pct:.1f}% ({stats['images_processed']}/{len(claimable_tasks)}) "
+                    f"rows={stats['rows_written']} faces={stats['face_rows_written']} "
+                    f"speed={speed:.2f} img/s ETA={eta_str} "
+                    f"[done={stats['tasks_processed']} failed={stats['tasks_failed']}]"
+                )
+
+        if remaining_workers > 0:
+            print(
+                f"[warn] cache worker loop exited with {remaining_workers} "
+                "unfinished worker(s); stale running tasks will be recovered on resume"
+            )
+    finally:
+        for worker in workers:
+            worker.join(timeout=2)
+        cache_sink.close()
+
+    elapsed = time.time() - start
+    stats["elapsed_seconds"] = elapsed
+    stats["images_per_second"] = stats["images_processed"] / max(elapsed, 1e-6)
+    stats["image_status_counts"] = dict(stats["image_status_counts"])
+    stats["gpu_worker_assignments"] = assignment_info
+    stats["task_state_counts"] = state.stage_counts(stage)
+    return stats
+
+# -----------------------------------------------------------------------------
+# Match Stage
+# -----------------------------------------------------------------------------
+
+def read_cache_bucket_rows(
+    cache_root: Path,
+    bucket: int,
+    target_posts: set,
+) -> Dict[Tuple[str, str], dict]:
+    result: Dict[Tuple[str, str], dict] = {}
+    bucket_dir = cache_root / "post_bucket" / f"{bucket:04d}"
+    if not bucket_dir.exists():
+        return result
+
+    columns = [
+        "post_id",
+        "post_image_id",
+        "post_image_path",
+        "image_width",
+        "image_height",
+        "row_type",
+        "image_status",
+        "det_face_count",
+        "selected_face_index",
+        "detect_pass",
+        "detect_size",
+        "detect_flip",
+        "det_score",
+        "bbox_x1",
+        "bbox_y1",
+        "bbox_x2",
+        "bbox_y2",
+        "bbox_x1_norm",
+        "bbox_y1_norm",
+        "bbox_x2_norm",
+        "bbox_y2_norm",
+        "embedding",
+        "pose_roll_deg",
+        "pose_yaw_proxy",
+        "pose_pitch_proxy",
+        "pose_bucket",
+        "error_code",
+        "error_message",
+    ]
+
+    parquet_files = sorted(bucket_dir.rglob("*.parquet"), key=lambda path: path.as_posix())
+    for parquet_file in parquet_files:
+        file_reader = pq.ParquetFile(str(parquet_file))
+        for batch in file_reader.iter_batches(batch_size=4096, columns=columns):
+            for row in batch.to_pylist():
+                post_id = row.get("post_id")
+                if post_id not in target_posts:
+                    continue
+                image_id = row.get("post_image_id")
+                if not image_id:
+                    continue
+                key = (post_id, image_id)
+                bucket_item = result.setdefault(
+                    key,
+                    {
+                        "event": None,
+                        "faces": [],
+                    },
+                )
+                row_type = row.get("row_type")
+                if row_type == "image":
+                    bucket_item["event"] = row
+                elif row_type == "face":
+                    bucket_item["faces"].append(row)
+    return result
+
+def run_match_stage(
+    args: argparse.Namespace,
+    run_ctx: RunContext,
+    state: SQLiteStateStore,
+    base_dir: Path,
+    model_pack: str,
+    reference_infos: Dict[str, ReferenceInfo],
+    post_to_refs: Dict[str, List[str]],
+    post_images: Dict[str, List[Tuple[str, str]]],
+    cache_input_root: Path,
+) -> dict:
+    stage = "match"
+    recovered = state.recover_stale_running(stage, args.stale_running_seconds)
+
+    result_schema = get_result_schema()
+    result_sink = RollingParquetSink(
+        output_dir=Path(run_ctx.result_run_dir),
+        file_prefix=f"match_{run_ctx.run_date}",
+        schema=result_schema,
+        flush_rows=args.flush_rows,
+        max_rows_per_file=args.max_rows_per_file,
+        max_file_mb=args.max_file_mb,
+        row_group_size=args.row_group_size,
+        compression=args.compression,
+    )
+
+    stats = {
+        "recovered_running": recovered,
+        "tasks_total": 0,
+        "tasks_skipped_done": 0,
+        "tasks_processed": 0,
+        "tasks_failed": 0,
+        "images_processed": 0,
+        "rows_written": 0,
+        "pairs_without_images": 0,
+        "decision_counts": defaultdict(int),
+    }
+
+    start = time.time()
+    posts = sorted(post_to_refs.keys())
+    posts_by_bucket: Dict[int, List[str]] = defaultdict(list)
+    for post_id in posts:
+        posts_by_bucket[stable_post_bucket(post_id, args.cache_bucket_count)].append(post_id)
+
+    match_pool: Optional[ThreadPoolExecutor] = None
+    if args.match_workers > 1:
+        match_pool = ThreadPoolExecutor(max_workers=args.match_workers)
+
+    try:
+        total_buckets = len(posts_by_bucket)
+        print(f"[DEBUG] Starting match stage: {total_buckets} buckets to process")
+        for bucket_idx, bucket in enumerate(sorted(posts_by_bucket.keys()), 1):
+            bucket_posts = sorted(posts_by_bucket[bucket])
+            print(f"[DEBUG] Processing bucket {bucket_idx}/{total_buckets} (bucket={bucket}): {len(bucket_posts)} posts")
+            cache_map = read_cache_bucket_rows(
+                cache_root=cache_input_root,
+                bucket=bucket,
+                target_posts=set(bucket_posts),
+            )
+            print(f"[DEBUG] Loaded {len(cache_map)} cache entries for bucket {bucket}")
+
+            for post_id in bucket_posts:
+                refs = post_to_refs[post_id]
+                images = post_images.get(post_id, [])
+
+                if not images:
+                    stats["pairs_without_images"] += len(refs)
+                    task_key = f"{post_id}::POST_NO_IMAGES"
+                    stats["tasks_total"] += 1
+                    if not state.claim_task(stage, task_key, args.max_retries):
+                        stats["tasks_skipped_done"] += 1
+                        continue
+                    try:
+                        for ref_id in refs:
+                            reference = reference_infos[ref_id]
+                            row = make_result_base_row(
+                                run_ctx=run_ctx,
+                                args=args,
+                                model_pack=model_pack,
+                                task_key=task_key,
+                                reference=reference,
+                                post_id=post_id,
+                                post_bucket=bucket,
+                                image_id=None,
+                                image_path=None,
+                                image_width=None,
+                                image_height=None,
+                                det_face_count=0,
+                            )
+                            row["decision"] = "POST_NO_IMAGES"
+                            row["error_code"] = "POST_NO_IMAGES"
+                            row["error_message"] = "no post image row found for post_id"
+                            result_sink.write_row(row)
+                            stats["rows_written"] += 1
+                            stats["decision_counts"][row["decision"]] += 1
+                        state.mark_done(stage, task_key)
+                        stats["tasks_processed"] += 1
+                    except Exception as exc:
+                        state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+                        stats["tasks_failed"] += 1
+                    continue
+
+                for image_id, raw_image_path in images:
+                    task_key = f"{post_id}::{image_id}"
+                    stats["tasks_total"] += 1
+                    if not state.claim_task(stage, task_key, args.max_retries):
+                        stats["tasks_skipped_done"] += 1
+                        continue
+
+                    stats["images_processed"] += 1
+                    key = (post_id, image_id)
+                    cache_item = cache_map.get(key)
+                    resolved = str(resolve_path(raw_image_path, base_dir))
+
+                    try:
+                        if cache_item is None:
+                            for ref_id in refs:
+                                reference = reference_infos[ref_id]
+                                row = make_result_base_row(
+                                    run_ctx=run_ctx,
+                                    args=args,
+                                    model_pack=model_pack,
+                                    task_key=task_key,
+                                    reference=reference,
+                                    post_id=post_id,
+                                    post_bucket=bucket,
+                                    image_id=image_id,
+                                    image_path=resolved,
+                                    image_width=None,
+                                    image_height=None,
+                                    det_face_count=0,
+                                )
+                                row["decision"] = "CACHE_MISS"
+                                row["error_code"] = "CACHE_MISS"
+                                row["error_message"] = "cache row not found for image task"
+                                result_sink.write_row(row)
+                                stats["rows_written"] += 1
+                                stats["decision_counts"][row["decision"]] += 1
+                            state.mark_done(stage, task_key)
+                            stats["tasks_processed"] += 1
+                            continue
+
+                        event_row = cache_item.get("event")
+                        face_rows = cache_item.get("faces") or []
+                        image_status = "OK"
+                        image_width = None
+                        image_height = None
+                        det_face_count = len(face_rows)
+                        image_path = resolved
+                        error_code = None
+                        error_message = None
+
+                        if event_row is not None:
+                            image_status = str(event_row.get("image_status") or "OK")
+                            image_width = event_row.get("image_width")
+                            image_height = event_row.get("image_height")
+                            det_face_count = int(event_row.get("det_face_count") or len(face_rows))
+                            image_path = event_row.get("post_image_path") or resolved
+                            error_code = event_row.get("error_code")
+                            error_message = event_row.get("error_message")
+
+                        if image_width is None or image_height is None:
+                            image_shape = (0, 0)
+                        else:
+                            image_shape = (int(image_height), int(image_width))
+
+                        def handle_reference(ref_id: str) -> List[dict]:
+                            reference = reference_infos[ref_id]
+                            base_row = make_result_base_row(
+                                run_ctx=run_ctx,
+                                args=args,
+                                model_pack=model_pack,
+                                task_key=task_key,
+                                reference=reference,
+                                post_id=post_id,
+                                post_bucket=bucket,
+                                image_id=image_id,
+                                image_path=image_path,
+                                image_width=image_width,
+                                image_height=image_height,
+                                det_face_count=det_face_count,
+                            )
+
+                            if image_status == "IMAGE_READ_ERROR":
+                                row = dict(base_row)
+                                row["decision"] = "IMAGE_READ_ERROR"
+                                row["error_code"] = error_code or "IMAGE_READ_ERROR"
+                                row["error_message"] = error_message or "image read failed"
+                                return [row]
+
+                            if image_status == "NO_FACE":
+                                row = dict(base_row)
+                                row["decision"] = "NO_FACE"
+                                return [row]
+
+                            if image_status == "NO_EMBEDDING":
+                                row = dict(base_row)
+                                row["decision"] = "NO_EMBEDDING"
+                                row["error_code"] = "NO_EMBEDDING"
+                                row["error_message"] = "no valid post face embedding in cache"
+                                return [row]
+
+                            return compare_reference_with_cached_faces(
+                                reference=reference,
+                                cached_faces=face_rows,
+                                image_shape=image_shape,
+                                args=args,
+                                base_row=base_row,
+                            )
+
+                        if match_pool is None:
+                            all_rows: List[dict] = []
+                            for ref_id in refs:
+                                all_rows.extend(handle_reference(ref_id))
+                        else:
+                            futures = [match_pool.submit(handle_reference, ref_id) for ref_id in refs]
+                            all_rows = []
+                            for future in futures:
+                                all_rows.extend(future.result())
+
+                        for row in all_rows:
+                            result_sink.write_row(row)
+                            stats["rows_written"] += 1
+                            stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
+
+                        state.mark_done(stage, task_key)
+                        stats["tasks_processed"] += 1
+                    except Exception as exc:
+                        state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+                        stats["tasks_failed"] += 1
+
+                    if (
+                        args.log_every_images > 0
+                        and stats["images_processed"] % args.log_every_images == 0
+                    ):
+                        elapsed = time.time() - start
+                        speed = stats["images_processed"] / max(elapsed, 1e-6)
+                        total_tasks = stats['tasks_total']
+                        current_tasks = stats['tasks_processed'] + stats['tasks_skipped_done']
+                        progress_pct = 100.0 * stats['images_processed'] / max(total_tasks, 1) if total_tasks > 0 else 0
+                        eta_seconds = (total_tasks - stats['images_processed']) / max(speed, 0.01) if total_tasks > 0 else 0
+                        eta_str = f"{eta_seconds/60:.1f}min" if eta_seconds < 3600 else f"{eta_seconds/3600:.1f}h"
+                        print(
+                            f"[match-progress] {progress_pct:.1f}% ({stats['images_processed']}/{total_tasks}) "
+                            f"bucket={bucket_idx}/{total_buckets} rows={stats['rows_written']} "
+                            f"speed={speed:.2f} img/s ETA={eta_str} "
+                            f"[done={stats['tasks_processed']} skipped={stats['tasks_skipped_done']} failed={stats['tasks_failed']}]"
+                        )
+    finally:
+        if match_pool is not None:
+            match_pool.shutdown(wait=True)
+        result_sink.close()
+
+    elapsed = time.time() - start
+    stats["elapsed_seconds"] = elapsed
+    stats["images_per_second"] = stats["images_processed"] / max(elapsed, 1e-6)
+    stats["decision_counts"] = dict(stats["decision_counts"])
+    stats["task_state_counts"] = state.stage_counts(stage)
+    return stats
+
+# -----------------------------------------------------------------------------
+# Run Context / Validation
+# -----------------------------------------------------------------------------
+
+def compute_run_key(args: argparse.Namespace, base_dir: Path) -> str:
+    payload = {
+        "run_mode": args.run_mode,
+        "references_csv": str(resolve_path(args.references_csv, base_dir)) if args.references_csv else None,
+        "references_root": str(resolve_path(args.references_root, base_dir)) if args.references_root else None,
+        "reference_image": str(resolve_path(args.reference_image, base_dir)) if args.reference_image else None,
+        "pairs_csv": str(resolve_path(args.pairs_csv, base_dir)) if args.pairs_csv else None,
+        "post_images_csv": str(resolve_path(args.post_images_csv, base_dir)) if args.post_images_csv else None,
+        "posts_root": str(resolve_path(args.posts_root, base_dir)) if args.posts_root else None,
+        "model_pack": args.model_pack,
+        "model_root": str(resolve_path(args.model_root, base_dir)),
+        "det_sizes": args.det_sizes,
+        "det_mode": args.det_mode,
+        "det_thresh": args.det_thresh,
+        "det_thresh_fallback": args.det_thresh_fallback,
+        "reference_det_thresh": args.reference_det_thresh,
+        "reference_pad_ratios": args.reference_pad_ratios,
+        "reference_small_side_threshold": args.reference_small_side_threshold,
+        "reference_agg": args.reference_agg,
+        "match_threshold": args.match_threshold,
+        "suspect_threshold": args.suspect_threshold,
+        "emit_all_faces": args.emit_all_faces,
+        "cache_bucket_count": args.cache_bucket_count,
+        "gpu_device_ids": args.gpu_device_ids_list,
+        "gpu_task_split": args.gpu_task_split,
+    }
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+def init_or_resume_run_context(
+    args: argparse.Namespace,
+    state: SQLiteStateStore,
+    base_dir: Path,
+    run_key: str,
+) -> RunContext:
+    existing_run_key = state.get_meta("run_key")
+    if existing_run_key is not None and existing_run_key != run_key and args.resume:
+        raise ValueError(
+            "State DB run_key mismatch. Input/config changed while --resume is enabled. "
+            "Use --no-resume or a different --state-db."
+        )
+
+    if existing_run_key is None:
+        state.set_meta("run_key", run_key)
+
+    context_text = state.get_meta("run_context")
+    if context_text and args.resume:
+        return RunContext.from_json(context_text)
+
+    now_local = datetime.now()
+    run_date = now_local.strftime("%Y%m%d")
+    run_stamp = now_local.strftime("%Y%m%d_%H%M%S")
+
+    result_root = resolve_path(args.output_root, base_dir)
+    cache_root = resolve_path(args.cache_root, base_dir)
+
+    context = RunContext(
+        run_id=str(uuid.uuid4()),
+        run_utc=now_utc_iso(),
+        run_date=run_date,
+        run_label=f"run_{run_stamp}",
+        result_run_dir=str(result_root / run_date / f"run_{run_stamp}"),
+        cache_run_dir=str(cache_root / run_date / f"run_{run_stamp}"),
+    )
+    state.set_meta("run_context", context.to_json())
+    return context
+
+def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
+    if not args.output_parquet:
+        return
+    path = Path(args.output_parquet)
+    if path.suffix.lower() == ".parquet":
+        args.output_root = str(path.with_suffix(""))
+    else:
+        args.output_root = str(path)
+
+def normalize_args(args: argparse.Namespace) -> None:
+    args.references_csv = clean_optional_text(args.references_csv)
+    args.references_root = clean_optional_text(args.references_root)
+    args.reference_image = clean_optional_text(args.reference_image)
+    args.reference_id = clean_optional_text(args.reference_id)
+
+    args.pairs_csv = clean_optional_text(args.pairs_csv)
+    args.post_images_csv = clean_optional_text(args.post_images_csv)
+    args.posts_root = clean_optional_text(args.posts_root)
+
+    args.output_root = clean_optional_text(args.output_root)
+    args.cache_root = clean_optional_text(args.cache_root)
+    args.cache_input_root = clean_optional_text(args.cache_input_root)
+    args.output_meta_json = clean_optional_text(args.output_meta_json)
+
+    args.state_db = clean_optional_text(args.state_db)
+    args.model_root = clean_optional_text(args.model_root)
+    args.path_base = clean_optional_text(args.path_base) or "."
+
+    args.gpu_device_ids = clean_optional_text(args.gpu_device_ids) or "0"
+    parsed_gpu_ids = parse_int_list(args.gpu_device_ids)
+    if not parsed_gpu_ids:
+        parsed_gpu_ids = [0]
+    args.gpu_device_ids_list = parsed_gpu_ids
+
+    normalize_output_root_from_legacy_arg(args)
+
+def validate_args(args: argparse.Namespace) -> None:
+    if args.run_mode not in RUN_MODES:
+        raise ValueError(f"Invalid run-mode: {args.run_mode}")
+
+    if not (args.references_csv or args.references_root or args.reference_image):
+        raise ValueError(
+            "At least one reference source is required: "
+            "--references-root or --references-csv or --reference-image"
+        )
+
+    if not args.pairs_csv:
+        raise ValueError("pairs-csv is required")
+
+    if not (args.post_images_csv or args.posts_root):
+        raise ValueError("One post source is required: --post-images-csv or --posts-root")
+
+    if args.suspect_threshold > args.match_threshold:
+        raise ValueError("suspect-threshold must be <= match-threshold")
+
+    if args.det_thresh_fallback > args.det_thresh:
+        raise ValueError("det-thresh-fallback should be <= det-thresh")
+
+    if args.reference_det_thresh <= 0:
+        raise ValueError("reference-det-thresh must be > 0")
+
+    if args.reference_small_side_threshold <= 0:
+        raise ValueError("reference-small-side-threshold must be > 0")
+
+    if args.max_retries <= 0:
+        raise ValueError("max-retries must be > 0")
+
+    if args.cache_bucket_count <= 0:
+        raise ValueError("cache-bucket-count must be > 0")
+
+    if not args.output_root:
+        raise ValueError("output-root is required")
+
+    if not args.cache_root:
+        raise ValueError("cache-root is required")
+
+    if not args.state_db:
+        raise ValueError("state-db is required")
+
+    if args.prefetch_workers <= 0:
+        raise ValueError("prefetch-workers must be > 0")
+
+    if args.prefetch_inflight <= 0:
+        raise ValueError("prefetch-inflight must be > 0")
+
+    if args.match_workers <= 0:
+        raise ValueError("match-workers must be > 0")
+
+    if args.gpu_result_queue_size <= 0:
+        raise ValueError("gpu-result-queue-size must be > 0")
+
+    if not args.gpu_device_ids_list:
+        raise ValueError("gpu-device-ids resolved to empty list")
+
+# -----------------------------------------------------------------------------
+# CLI
+# -----------------------------------------------------------------------------
+
+def parse_args() -> argparse.Namespace:
+    cfg_inputs = CONFIG["inputs"]
+    cfg_pipeline = CONFIG["pipeline"]
+    cfg_output = CONFIG["output"]
+    cfg_io = CONFIG["io"]
+    cfg_model = CONFIG["model"]
+    cfg_decision = CONFIG["decision"]
+
+    parser = argparse.ArgumentParser(
+        description="Batch face matching with cache/match stages and partitioned parquet outputs."
+    )
+
+    parser.add_argument("--run-mode", choices=sorted(RUN_MODES), default=cfg_pipeline["run_mode"])
+    parser.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_pipeline["resume"],
+        help="Enable resume from SQLite state",
+    )
+
+    parser.add_argument("--path-base", default=cfg_inputs["path_base"])
+    parser.add_argument("--state-db", default=cfg_pipeline["state_db"])
+    parser.add_argument("--max-retries", type=int, default=cfg_pipeline["max_retries"])
+    parser.add_argument(
+        "--stale-running-seconds",
+        type=int,
+        default=cfg_pipeline["stale_running_seconds"],
+    )
+    parser.add_argument("--log-every-images", type=int, default=cfg_pipeline["log_every_images"])
+
+    parser.add_argument("--references-csv", default=cfg_inputs["references_csv"])
+    parser.add_argument("--references-root", default=cfg_inputs["references_root"])
+    parser.add_argument("--reference-image", default=cfg_inputs["reference_image"])
+    parser.add_argument("--reference-id", default=cfg_inputs["reference_id"])
+
+    parser.add_argument("--pairs-csv", default=cfg_inputs["pairs_csv"])
+    parser.add_argument("--post-images-csv", default=cfg_inputs["post_images_csv"])
+    parser.add_argument("--posts-root", default=cfg_inputs["posts_root"])
+
+    parser.add_argument("--output-root", default=cfg_output["result_root"])
+    parser.add_argument("--cache-root", default=cfg_output["cache_root"])
+    parser.add_argument("--cache-input-root", default=cfg_output["cache_input_root"])
+    parser.add_argument("--output-meta-json", default=cfg_output["meta_json"])
+    parser.add_argument(
+        "--output-parquet",
+        default=None,
+        help="Legacy path. If set, uses parent/stem as output-root.",
+    )
+    parser.add_argument("--compression", default=cfg_output["compression"])
+
+    parser.add_argument("--flush-rows", type=int, default=cfg_output["flush_rows"])
+    parser.add_argument("--max-rows-per-file", type=int, default=cfg_output["max_rows_per_file"])
+    parser.add_argument("--max-file-mb", type=int, default=cfg_output["max_file_mb"])
+    parser.add_argument("--row-group-size", type=int, default=cfg_output["row_group_size"])
+
+    parser.add_argument("--cache-flush-rows", type=int, default=cfg_output["cache_flush_rows"])
+    parser.add_argument(
+        "--cache-max-rows-per-file",
+        type=int,
+        default=cfg_output["cache_max_rows_per_file"],
+    )
+    parser.add_argument("--cache-max-file-mb", type=int, default=cfg_output["cache_max_file_mb"])
+    parser.add_argument(
+        "--cache-row-group-size",
+        type=int,
+        default=cfg_output["cache_row_group_size"],
+    )
+    parser.add_argument("--cache-bucket-count", type=int, default=cfg_output["cache_bucket_count"])
+    parser.add_argument(
+        "--max-open-cache-partitions",
+        type=int,
+        default=cfg_output["max_open_cache_partitions"],
+    )
+
+    parser.add_argument("--prefetch-workers", type=int, default=cfg_io["prefetch_workers"])
+    parser.add_argument("--prefetch-inflight", type=int, default=cfg_io["prefetch_inflight"])
+    parser.add_argument("--match-workers", type=int, default=cfg_io["match_workers"])
+    parser.add_argument("--gpu-device-ids", default=cfg_io["gpu_device_ids"])
+    parser.add_argument(
+        "--gpu-task-split",
+        choices=["post-hash", "round-robin"],
+        default=cfg_io["gpu_task_split"],
+    )
+    parser.add_argument(
+        "--gpu-result-queue-size",
+        type=int,
+        default=cfg_io["gpu_result_queue_size"],
+    )
+
+    parser.add_argument("--model-pack", default=cfg_model["model_pack"])
+    parser.add_argument("--model-root", default=cfg_model["model_root"])
+    parser.add_argument("--det-sizes", default=cfg_model["det_sizes"])
+    parser.add_argument("--det-mode", choices=["fast", "recall"], default=cfg_model["det_mode"])
+    parser.add_argument("--det-thresh", type=float, default=cfg_model["det_thresh"])
+    parser.add_argument(
+        "--det-thresh-fallback", type=float, default=cfg_model["det_thresh_fallback"]
+    )
+    parser.add_argument(
+        "--enable-flip-pass",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_model["enable_flip_pass"],
+    )
+    parser.add_argument("--max-faces-per-image", type=int, default=cfg_model["max_faces_per_image"])
+    parser.add_argument("--dedupe-iou", type=float, default=cfg_model["dedupe_iou"])
+    parser.add_argument(
+        "--min-face-area-ratio", type=float, default=cfg_model["min_face_area_ratio"]
+    )
+    parser.add_argument("--max-bbox-aspect", type=float, default=cfg_model["max_bbox_aspect"])
+    parser.add_argument(
+        "--reference-det-thresh", type=float, default=cfg_model["reference_det_thresh"]
+    )
+    parser.add_argument("--reference-pad-ratios", default=cfg_model["reference_pad_ratios"])
+    parser.add_argument(
+        "--reference-small-side-threshold",
+        type=int,
+        default=cfg_model["reference_small_side_threshold"],
+    )
+    parser.add_argument(
+        "--reference-agg",
+        choices=["max", "mean"],
+        default=cfg_model["reference_agg"],
+    )
+
+    parser.add_argument("--match-threshold", type=float, default=cfg_decision["match_threshold"])
+    parser.add_argument(
+        "--suspect-threshold", type=float, default=cfg_decision["suspect_threshold"]
+    )
+    parser.add_argument(
+        "--emit-all-faces",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_decision["emit_all_faces"],
+    )
+
+    return parser.parse_args()
+
+# -----------------------------------------------------------------------------
+# Meta
+# -----------------------------------------------------------------------------
+
+def build_meta(
+    args: argparse.Namespace,
+    run_ctx: RunContext,
+    paths: dict,
+    stats: dict,
+) -> dict:
+    return {
+        "run": {
+            "run_id": run_ctx.run_id,
+            "run_utc": run_ctx.run_utc,
+            "run_date": run_ctx.run_date,
+            "run_label": run_ctx.run_label,
+            "result_run_dir": run_ctx.result_run_dir,
+            "cache_run_dir": run_ctx.cache_run_dir,
+        },
+        "mode": args.run_mode,
+        "paths": paths,
+        "config": {
+            "references_csv": args.references_csv,
+            "references_root": args.references_root,
+            "pairs_csv": args.pairs_csv,
+            "post_images_csv": args.post_images_csv,
+            "posts_root": args.posts_root,
+            "model_pack": args.model_pack,
+            "model_root": args.model_root,
+            "det_sizes": args.det_sizes,
+            "det_mode": args.det_mode,
+            "det_thresh": args.det_thresh,
+            "det_thresh_fallback": args.det_thresh_fallback,
+            "reference_det_thresh": args.reference_det_thresh,
+            "reference_pad_ratios": args.reference_pad_ratios,
+            "reference_small_side_threshold": args.reference_small_side_threshold,
+            "reference_agg": args.reference_agg,
+            "enable_flip_pass": args.enable_flip_pass,
+            "max_faces_per_image": args.max_faces_per_image,
+            "dedupe_iou": args.dedupe_iou,
+            "min_face_area_ratio": args.min_face_area_ratio,
+            "max_bbox_aspect": args.max_bbox_aspect,
+            "match_threshold": args.match_threshold,
+            "suspect_threshold": args.suspect_threshold,
+            "emit_all_faces": args.emit_all_faces,
+            "resume": args.resume,
+            "state_db": args.state_db,
+            "cache_bucket_count": args.cache_bucket_count,
+            "prefetch_workers": args.prefetch_workers,
+            "prefetch_inflight": args.prefetch_inflight,
+            "match_workers": args.match_workers,
+            "gpu_device_ids": args.gpu_device_ids_list,
+            "gpu_task_split": args.gpu_task_split,
+            "gpu_result_queue_size": args.gpu_result_queue_size,
+        },
+        "stats": stats,
+    }
+
+# -----------------------------------------------------------------------------
+# Main
+# -----------------------------------------------------------------------------
+
+def main() -> None:
+    args = parse_args()
+    normalize_args(args)
+    validate_args(args)
+
+    base_dir = Path(args.path_base).resolve()
+
+    if pa is None or pq is None:
+        raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
+
+    args.model_root = str(resolve_path(args.model_root, base_dir))
+    args.reference_pad_ratios = parse_float_list(args.reference_pad_ratios)
+
+    det_sizes = parse_det_sizes(args.det_sizes)
+    detect_passes = build_detect_passes(
+        det_sizes=det_sizes,
+        det_thresh=args.det_thresh,
+        det_thresh_fallback=args.det_thresh_fallback,
+        enable_flip=args.enable_flip_pass,
+    )
+
+    references = load_references(args, base_dir)
+    post_to_refs, pair_count, duplicate_pairs = load_pairs(args.pairs_csv)
+    if not post_to_refs:
+        raise ValueError("No valid pairs loaded from pairs CSV")
+
+    missing_refs = sorted(
+        {
+            reference_id
+            for refs in post_to_refs.values()
+            for reference_id in refs
+            if reference_id not in references
+        }
+    )
+    if missing_refs:
+        raise ValueError(
+            f"pairs CSV references not found in references input: {missing_refs[:10]}"
+        )
+
+    target_post_ids = set(post_to_refs.keys())
+    if args.post_images_csv:
+        post_images = load_post_images_from_csv(args.post_images_csv, target_post_ids)
+    else:
+        post_images = load_post_images_from_root(args.posts_root, target_post_ids)
+
+    reference_image_total = sum(len(paths) for paths in references.values())
+    image_tasks = build_image_tasks(post_to_refs, post_images)
+
+    state_path = resolve_path(args.state_db, base_dir)
+    state = SQLiteStateStore(state_path)
+
+    if not args.resume:
+        state.reset()
+
+    run_key = compute_run_key(args, base_dir)
+    run_ctx = init_or_resume_run_context(args, state, base_dir, run_key)
+
+    print("=" * 80)
+    print("Batch Face Match")
+    print("=" * 80)
+    print(f"Run mode: {args.run_mode}")
+    print(f"Resume: {args.resume}")
+    print(f"State DB: {state_path}")
+    print(f"Run id: {run_ctx.run_id}")
+    print(f"Run date: {run_ctx.run_date}")
+    print(f"Result output: {run_ctx.result_run_dir}")
+    print(f"Cache output: {run_ctx.cache_run_dir}")
+    print(f"References (people): {len(references)}")
+    print(f"Reference images: {reference_image_total}")
+    print(f"Pairs (unique): {pair_count}")
+    print(f"Pairs (duplicate removed): {duplicate_pairs}")
+    print(f"Posts in pairs: {len(post_to_refs)}")
+    print(f"Image tasks: {len(image_tasks)}")
+    print(f"Model root: {args.model_root}")
+    print(f"GPU devices: {args.gpu_device_ids_list}")
+    print(f"GPU split strategy: {args.gpu_task_split}")
+    print(f"Reference aggregation: {args.reference_agg}")
+
+    pass_desc = [
+        f"{p.name}@{p.input_size[0]}x{p.input_size[1]}:thr={p.det_thresh}:flip={p.flip}"
+        for p in detect_passes
+    ]
+    print(f"Detect passes ({len(detect_passes)}):")
+    for line in pass_desc:
+        print(f"  - {line}")
+
+    reference_infos: Dict[str, ReferenceInfo] = {}
+    if args.run_mode in {"full", "match-from-cache"}:
+        available = ort.get_available_providers()
+        ref_device = None
+        if "CUDAExecutionProvider" in available and args.gpu_device_ids_list:
+            ref_device = int(args.gpu_device_ids_list[0])
+
+        app = init_model(
+            model_pack=args.model_pack,
+            model_root=args.model_root,
+            first_det_size=det_sizes[0],
+            det_thresh=args.det_thresh,
+            cuda_device_id=ref_device,
+            allow_cpu_fallback=True,
+        )
+        reference_infos = load_reference_embeddings(
+            app=app,
+            references=references,
+            base_dir=base_dir,
+            detect_passes=detect_passes,
+            args=args,
+        )
+        ok_references = sum(1 for item in reference_infos.values() if item.status == "OK")
+        ready_reference_images = sum(item.valid_count for item in reference_infos.values())
+        print(f"Reference embeddings ready (people): {ok_references}/{len(reference_infos)}")
+        print(
+            f"Reference embeddings ready (images): "
+            f"{ready_reference_images}/{reference_image_total}"
+        )
+
+    stats = {
+        "run_id": run_ctx.run_id,
+        "run_utc": run_ctx.run_utc,
+        "references_total": len(references),
+        "reference_images_total": reference_image_total,
+        "pairs_total": pair_count,
+        "tasks_total": len(image_tasks),
+        "cache": None,
+        "match": None,
+    }
+
+    try:
+        if args.run_mode in {"full", "cache-post-faces"}:
+            print("-" * 80)
+            print("Stage: cache-post-faces")
+            print(f"[DEBUG] Starting cache stage with {len(image_tasks)} image tasks")
+            cache_stats = run_cache_stage(
+                args=args,
+                run_ctx=run_ctx,
+                state=state,
+                base_dir=base_dir,
+                detect_passes=detect_passes,
+                tasks=image_tasks,
+            )
+            stats["cache"] = cache_stats
+            print(
+                "cache done: "
+                f"images={cache_stats['images_processed']} rows={cache_stats['rows_written']} "
+                f"speed={cache_stats['images_per_second']:.2f} img/s"
+            )
+            print(f"[DEBUG] Cache stage stats: {cache_stats['task_state_counts']}")
+
+        if args.run_mode in {"full", "match-from-cache"}:
+            print("-" * 80)
+            print("Stage: match-from-cache")
+            print(f"[DEBUG] Posts to process: {len(post_to_refs)}")
+            print(f"[DEBUG] References loaded: {len(reference_infos)}")
+
+            if args.cache_input_root:
+                cache_input_root = resolve_path(args.cache_input_root, base_dir)
+            else:
+                cache_input_root = Path(run_ctx.cache_run_dir)
+
+            print(f"[DEBUG] Cache input root: {cache_input_root}")
+            if not cache_input_root.exists():
+                raise FileNotFoundError(
+                    f"cache input root not found: {cache_input_root}. "
+                    "Run cache-post-faces first or set --cache-input-root"
+                )
+
+            match_stats = run_match_stage(
+                args=args,
+                run_ctx=run_ctx,
+                state=state,
+                base_dir=base_dir,
+                model_pack=args.model_pack,
+                reference_infos=reference_infos,
+                post_to_refs=post_to_refs,
+                post_images=post_images,
+                cache_input_root=cache_input_root,
+            )
+            stats["match"] = match_stats
+            print(
+                "match done: "
+                f"images={match_stats['images_processed']} rows={match_stats['rows_written']} "
+                f"speed={match_stats['images_per_second']:.2f} img/s"
+            )
+            print(f"Decision counts: {match_stats['decision_counts']}")
+            print(f"[DEBUG] Match stage stats: {match_stats['task_state_counts']}")
+    finally:
+        state.close()
+
+    print("-" * 80)
+    print("Done")
+    if stats.get("cache"):
+        print(f"Cache output: {run_ctx.cache_run_dir}")
+    if stats.get("match"):
+        print(f"Result output: {run_ctx.result_run_dir}")
+    print("-" * 80)
+
+    if args.output_meta_json:
+        meta_path = resolve_path(args.output_meta_json, base_dir)
+    else:
+        meta_path = Path(run_ctx.result_run_dir) / "run_meta.json"
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
+
+    meta = build_meta(
+        args=args,
+        run_ctx=run_ctx,
+        paths={
+            "state_db": str(resolve_path(args.state_db, base_dir)),
+            "result_run_dir": run_ctx.result_run_dir,
+            "cache_run_dir": run_ctx.cache_run_dir,
+            "cache_input_root": str(resolve_path(args.cache_input_root, base_dir))
+            if args.cache_input_root
+            else run_ctx.cache_run_dir,
+        },
+        stats=stats,
+    )
+    with open(meta_path, "w", encoding="utf-8") as fp:
+        json.dump(meta, fp, ensure_ascii=False, indent=2)
+    print(f"Output meta json: {meta_path}")
+
+if __name__ == "__main__":
+    main()
