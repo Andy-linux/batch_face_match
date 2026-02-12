@@ -6,25 +6,6 @@
 
 ---
 
-## 0) 直接运行前必改（`python batch_face_match.py`）
-
-按当前脚本默认推荐的 **manifest 模式**，至少确认这 6 项：
-
-- `inputs.references_manifest_parquet`
-- `inputs.post_images_manifest_parquet`
-- `inputs.pairs_csv`
-- `output.result_root`
-- `output.cache_root`
-- `pipeline.state_db`
-
-如果你不走 manifest 模式：
-
-- 把 `inputs.references_manifest_parquet = None`
-- 把 `inputs.post_images_manifest_parquet = None`
-- 再改 `inputs.references_root` / `inputs.references_csv` / `inputs.posts_root` / `inputs.post_images_csv`
-
----
-
 ## 1) 配置优先级（`CONFIG` vs CLI）
 
 - `CONFIG`：给 CLI 参数提供默认值（见 `parse_args()` 里 `default=...`）。
@@ -38,7 +19,6 @@
 - 脚本内部有 `resolve_path(path_text, base_dir)`：当路径不是绝对路径时，会按 `base_dir = Path(--path-base).resolve()` 拼接并解析。
 - **会使用 `--path-base` 的地方（相对路径会按它解析）**：
   - `--state-db`、`--output-root`、`--cache-root`、`--cache-input-root`、`--model-root`
-  - `--references-manifest-parquet`、`--post-images-manifest-parquet`
   - `post_images.csv` 里的 `image_path`（图片路径在读图时会 `resolve_path(..., base_dir)`）
   - `references_root`（目录会 `resolve_path(..., base_dir)`）
 - **不会自动按 `--path-base` 解析的地方（建议写绝对路径，或确保当前工作目录正确）**：
@@ -61,21 +41,19 @@
 
 | `CONFIG` 路径 | CLI 参数 | 说明 |
 |---|---|---|
-| `inputs.references_manifest_parquet` | `--references-manifest-parquet` | 参考图路径清单 Parquet（可选）。列要求：`reference_id/person_id` + `reference_image_path/image_path`。设置后会优先使用 manifest，并跳过 `references_csv/references_root/reference_image`。 |
 | `inputs.references_csv` | `--references-csv` | 参考图清单 CSV（可选）。列名要求：`reference_id/person_id` + `reference_image_path/image_path`。与 `references_root`/`reference_image` 会合并去重。 |
 | `inputs.references_root` | `--references-root` | 参考图根目录（可选）。目录结构：`<root>/<reference_id>/*.jpg`（支持递归子目录）。 |
 | `inputs.reference_image` | `--reference-image` | 单张参考图（可选）。通常用于快速单人跑通。 |
 | `inputs.reference_id` | `--reference-id` | 与 `--reference-image` 配套（可选）。不填则用图片文件名 stem 作为 `reference_id`。 |
 | `inputs.pairs_csv` | `--pairs-csv` | 关联表 CSV（必填）。列名要求：`post_id` + `reference_id/person_id`。只会对关联表里的 `(reference_id, post_id)` 做匹配。 |
-| `inputs.post_images_manifest_parquet` | `--post-images-manifest-parquet` | post 图片路径清单 Parquet（可选）。列要求：`post_id` + `post_image_path/image_path`，可选 `post_image_id`。设置后优先使用 manifest，不再遍历 `posts_root`。 |
 | `inputs.post_images_csv` | `--post-images-csv` | post 图片清单 CSV（可选）。列名要求：`post_id,image_path`；可选列：`image_id`（不填则用文件名）。 |
 | `inputs.posts_root` | `--posts-root` | post 图片根目录（可选）。目录结构：`<root>/<post_id>/*.(jpg/png/...)`（递归扫描）。 |
 | `inputs.path_base` | `--path-base` | 路径基准目录（默认 `.`）。影响一部分相对路径解析（见上文“路径规则”）。 |
 
 必选关系（见 `validate_args()`）：
 
-- 参考图来源至少给一个：`--references-manifest-parquet` / `--references-root` / `--references-csv` / `--reference-image`
-- post 图片来源至少给一个：`--post-images-manifest-parquet` / `--posts-root` / `--post-images-csv`
+- 参考图来源至少给一个：`--references-root` / `--references-csv` / `--reference-image`
+- post 图片来源至少给一个：`--posts-root` / `--post-images-csv`
 
 ---
 
@@ -85,21 +63,15 @@
 |---|---|---|
 | `pipeline.run_mode` | `--run-mode` | 运行模式：`full`（两阶段全跑） / `cache-post-faces`（只缓存） / `match-from-cache`（只匹配）。 |
 | `pipeline.resume` | `--resume / --no-resume` | 是否断点续跑（默认开启）。状态存在 SQLite（`--state-db`）。 |
-| `pipeline.strict_stage_key` | `--strict-stage-key / --no-strict-stage-key` | 当某个 stage 的关键配置变化时，是否直接报错（开启）或自动清空该 stage 状态后继续（关闭，默认）。 |
-| `pipeline.reference_scope` | `--reference-scope` | 参考图预处理范围：`active-posts`（只处理当前有图片的 post 关联到的人）/ `all-pairs`（处理 pairs 里所有人）。 |
-| `pipeline.reference_cache_enabled` | `--reference-cache / --no-reference-cache` | 是否启用参考图 embedding 磁盘缓存（`.npz`）。 |
 | `pipeline.state_db` | `--state-db` | 任务状态库路径（SQLite WAL）。同一 `state_db` + `--resume` 会继续同一次 run 的输出目录。 |
 | `pipeline.max_retries` | `--max-retries` | 单个任务最大尝试次数（失败达到上限会被跳过）。 |
 | `pipeline.stale_running_seconds` | `--stale-running-seconds` | 将“卡住的 running 任务”回收为 pending 的时间阈值（秒）。 |
 | `pipeline.log_every_images` | `--log-every-images` | 每处理 N 张图片打印一次进度（0/负数表示不打印）。 |
 
-关于 `--resume` 的三个关键点：
+关于 `--resume` 的两个关键点：
 
-1. 脚本会计算一个全局 `input_key`（输入源与模型路径等的哈希）。当 `--resume` 且 `state_db` 里已有 `input_key` 时，如果不一致会报错，提示用 `--no-resume` 或换 `--state-db`。
-2. 每个阶段（`ref_embed`/`cache`/`match`）还有独立 `stage_key`。若 `stage_key` 变化：
-   - `strict_stage_key=true`：直接报错。
-   - `strict_stage_key=false`：自动清空该阶段 task_state，再按新配置重跑该阶段。
-3. `state_db` 里会保存 `run_context`（包含本次 run 的输出目录）。当 `--resume` 打开时，会继续写到旧的输出目录（即使你改了 `--output-root/--cache-root`，也不会生效）。
+1. 脚本会计算一个 `run_key`（输入与关键配置的哈希）。当 `--resume` 且 `state_db` 里已有 `run_key` 时，如果不一致会直接报错，提示用 `--no-resume` 或换 `--state-db`。
+2. `state_db` 里会保存 `run_context`（包含本次 run 的输出目录）。当 `--resume` 打开时，会继续写到旧的输出目录（即使你改了 `--output-root/--cache-root`，也不会生效）。
 
 ---
 
@@ -109,7 +81,6 @@
 |---|---|---|
 | `output.result_root` | `--output-root` | 匹配结果根目录。实际写入目录为：`<output-root>/<YYYYMMDD>/run_<timestamp>/...` |
 | `output.cache_root` | `--cache-root` | post 人脸缓存根目录。实际写入目录为：`<cache-root>/<YYYYMMDD>/run_<timestamp>/...` |
-| `output.reference_cache_root` | `--reference-cache-root` | 参考图 embedding 缓存目录（`--reference-cache` 开启时生效）。 |
 | `output.cache_input_root` | `--cache-input-root` | `match-from-cache` 读缓存用的目录。为空则默认读取当前 run 的 `cache_run_dir`。 |
 | `output.meta_json` | `--output-meta-json` | 运行元信息 JSON 输出路径。若传空/`none`，则落到 `result_run_dir/run_meta.json`。 |
 | `output.compression` | `--compression` | Parquet 压缩算法（例如 `zstd`/`snappy`/`gzip`）。 |
@@ -121,7 +92,7 @@
 | `output.cache_max_rows_per_file` | `--cache-max-rows-per-file` | 缓存写出：单文件最大行数。 |
 | `output.cache_max_file_mb` | `--cache-max-file-mb` | 缓存写出：单文件最大（估算）大小。 |
 | `output.cache_row_group_size` | `--cache-row-group-size` | 缓存写出：row group 大小。 |
-| `output.cache_bucket_count` | `--cache-bucket-count` | 缓存分桶数量（目录 `post_bucket/0000..`）。缓存与匹配必须一致；也会影响相关 stage 的 `stage_key`。 |
+| `output.cache_bucket_count` | `--cache-bucket-count` | 缓存分桶数量（目录 `post_bucket/0000..`）。缓存与匹配必须一致；也会影响 `--resume` 的 `run_key`。 |
 | `output.max_open_cache_partitions` | `--max-open-cache-partitions` | 缓存分桶写入时，最多同时打开多少个分桶 writer（超出会 LRU 关闭）。 |
 
 ---
@@ -168,7 +139,6 @@
 | `decision.match_threshold` | `--match-threshold` | 相似度阈值（cosine similarity）：`>= match_threshold` 判为 `MATCH`。 |
 | `decision.suspect_threshold` | `--suspect-threshold` | `>= suspect_threshold` 且 `< match_threshold` 判为 `MAYBE`（要求 `suspect_threshold <= match_threshold`）。 |
 | `decision.emit_all_faces` | `--emit-all-faces / --no-emit-all-faces` | 是否对每张 post 图输出“全部人脸”的结果行；否则只取“最相似的一张脸”。 |
-| `decision.emit_post_no_images_rows` | `--emit-post-no-images-rows / --no-emit-post-no-images-rows` | 当 post 没有图片时，是否按 reference 输出 `POST_NO_IMAGES` 结果行。关闭可显著减少无效输出行。 |
 
 ---
 
@@ -176,14 +146,12 @@
 
 ### 4.1 直接改 `CONFIG`（最省事的“按配置区跑”）
 
-1) 打开 `batch_face_match.py` 顶部 `CONFIG`，把路径改成你机器上的路径，例如（Windows 示例，manifest 模式）：
+1) 打开 `batch_face_match.py` 顶部 `CONFIG`，把路径改成你机器上的路径，例如（Windows 示例）：
 
 ```python
-CONFIG["inputs"]["references_manifest_parquet"] = "input/ref_images_manifest.parquet"
-CONFIG["inputs"]["post_images_manifest_parquet"] = "input/post_images_manifest.parquet"
+CONFIG["inputs"]["references_root"] = "input/ref_people"
 CONFIG["inputs"]["pairs_csv"] = "input/pairs.csv"
-CONFIG["inputs"]["references_root"] = None
-CONFIG["inputs"]["posts_root"] = None
+CONFIG["inputs"]["posts_root"] = "input/post"
 
 CONFIG["output"]["result_root"] = "output/match_results"
 CONFIG["output"]["cache_root"] = "output/post_face_cache"
@@ -248,7 +216,6 @@ python batch_face_match.py ^
 - `suspect-threshold must be <= match-threshold`：调低 `suspect_threshold` 或调高 `match_threshold`。
 - `det-thresh-fallback should be <= det-thresh`：确保 `det_thresh_fallback <= det_thresh`。
 - `references root not found / posts root not found`：检查 `references_root/posts_root` 路径（以及你运行脚本的当前目录）。
-- `references manifest parquet not found / post images manifest parquet not found`：检查 `inputs.references_manifest_parquet`、`inputs.post_images_manifest_parquet` 路径。
-- `State DB input_key mismatch ... while --resume`：你改了输入源或模型路径等关键输入，还在用旧的 `--state-db` + `--resume`。解决：`--no-resume` 或换一个新的 `--state-db`。
-- `Stage key mismatch ... while --resume`：你改了某个阶段关键参数且开启了 `--strict-stage-key`。解决：`--no-strict-stage-key` 让脚本自动清空该阶段状态，或换新的 `--state-db`。
+- `State DB run_key mismatch ... while --resume`：你改了关键输入/配置但还在用旧的 `--state-db` + `--resume`。解决：`--no-resume` 或换一个新的 `--state-db`。
 - 仅跑 `match-from-cache` 时提示 `cache input root not found`：要么先跑过 `cache-post-faces`，要么正确设置 `--cache-input-root`。
+

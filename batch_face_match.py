@@ -64,29 +64,18 @@ if TYPE_CHECKING:
 
 CONFIG = {
     "inputs": {
-        # Reference source strategy:
-        # 1) Preferred large-scale mode: set references_manifest_parquet
-        # 2) Fallback mixed mode: use references_root / references_csv / reference_image
-        "references_manifest_parquet": "input/ref_images_manifest.parquet",
-        "references_csv": None,
-        "references_root": None,
+        "references_csv": "docs/examples/references.csv",
+        "references_root": "/mnt/xianbeipstars/insightface/input/ref",
         "reference_image": None,
         "reference_id": None,
-        "pairs_csv": "input/pairs.csv",
-        # Post source strategy:
-        # 1) Preferred large-scale mode: set post_images_manifest_parquet
-        # 2) Fallback mode: use post_images_csv or posts_root
-        "post_images_manifest_parquet": "input/post_images_manifest.parquet",
+        "pairs_csv": "/mnt/xianbeipstars/insightface/input/pairs_valid.csv",
         "post_images_csv": None,
-        "posts_root": None,
+        "posts_root": "/mnt/xianbeipstars/insightface/input/post",
         "path_base": ".",
     },
     "pipeline": {
-        "run_mode": "full",  # full | cache-post-faces | match-from-cache
+        "run_mode": "match-from-cache",  # full | cache-post-faces | match-from-cache
         "resume": True,
-        "strict_stage_key": False,
-        "reference_scope": "active-posts",  # active-posts | all-pairs
-        "reference_cache_enabled": True,
         "state_db": "output/runtime_state.sqlite3",
         "max_retries": 3,
         "stale_running_seconds": 900,
@@ -95,7 +84,6 @@ CONFIG = {
     "output": {
         "result_root": "output/match_results",
         "cache_root": "output/post_face_cache",
-        "reference_cache_root": "output/reference_embedding_cache",
         "cache_input_root": None,
         "meta_json": "output/match_run_meta.json",
         "compression": "zstd",
@@ -139,7 +127,6 @@ CONFIG = {
         "match_threshold": 0.20,
         "suspect_threshold": 0.15,
         "emit_all_faces": False,
-        "emit_post_no_images_rows": True,
     },
 }
 
@@ -322,138 +309,6 @@ def parse_int_list(value: str) -> List[int]:
     return values
 
 
-def stable_hash(payload: dict) -> str:
-    text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha1(text.encode("utf-8")).hexdigest()
-
-
-def build_reference_profile_signature(
-    args: argparse.Namespace,
-    detect_passes: Sequence[DetectPass],
-) -> str:
-    payload = {
-        "model_pack": args.model_pack,
-        "det_sizes": [f"{p.input_size[0]}x{p.input_size[1]}" for p in detect_passes],
-        "det_thresh": args.det_thresh,
-        "det_thresh_fallback": args.det_thresh_fallback,
-        "det_mode": args.det_mode,
-        "reference_det_thresh": args.reference_det_thresh,
-        "reference_pad_ratios": list(args.reference_pad_ratios),
-        "reference_small_side_threshold": args.reference_small_side_threshold,
-        "dedupe_iou": args.dedupe_iou,
-        "min_face_area_ratio": args.min_face_area_ratio,
-        "max_bbox_aspect": args.max_bbox_aspect,
-        "max_faces_per_image": args.max_faces_per_image,
-    }
-    return stable_hash(payload)
-
-
-class ReferenceEmbeddingCache:
-    def __init__(
-        self,
-        root: Path,
-        enabled: bool,
-        profile_signature: str,
-        model_pack: str,
-    ) -> None:
-        self.root = root
-        self.enabled = bool(enabled)
-        self.profile_signature = profile_signature
-        self.model_pack = model_pack
-        self.stats = {
-            "hits": 0,
-            "misses": 0,
-            "writes": 0,
-            "load_errors": 0,
-            "write_errors": 0,
-        }
-        if self.enabled:
-            self.root.mkdir(parents=True, exist_ok=True)
-
-    def _cache_key(self, reference_id: str, image_path: str) -> str:
-        path = Path(image_path)
-        size = -1
-        mtime_ns = -1
-        try:
-            stat = path.stat()
-            size = int(stat.st_size)
-            mtime_ns = int(stat.st_mtime_ns)
-        except Exception:
-            pass
-
-        payload = {
-            "reference_id": reference_id,
-            "image_path": str(path),
-            "size": size,
-            "mtime_ns": mtime_ns,
-            "profile": self.profile_signature,
-            "model_pack": self.model_pack,
-        }
-        return stable_hash(payload)
-
-    def _cache_file(self, key: str) -> Path:
-        return self.root / key[:2] / f"{key}.npz"
-
-    def load(
-        self,
-        reference_id: str,
-        image_path: str,
-    ) -> Optional[Tuple[np.ndarray, float]]:
-        if not self.enabled:
-            return None
-
-        key = self._cache_key(reference_id, image_path)
-        cache_path = self._cache_file(key)
-        if not cache_path.exists():
-            self.stats["misses"] += 1
-            return None
-
-        try:
-            data = np.load(str(cache_path), allow_pickle=False)
-            embedding = np.asarray(data["embedding"], dtype=np.float32)
-            det_score = float(data["det_score"])
-            if embedding.ndim != 1 or embedding.size == 0:
-                raise ValueError("invalid embedding shape")
-            self.stats["hits"] += 1
-            return embedding, det_score
-        except Exception:
-            self.stats["load_errors"] += 1
-            self.stats["misses"] += 1
-            return None
-
-    def save(
-        self,
-        reference_id: str,
-        image_path: str,
-        embedding: np.ndarray,
-        det_score: float,
-    ) -> None:
-        if not self.enabled:
-            return
-
-        key = self._cache_key(reference_id, image_path)
-        cache_path = self._cache_file(key)
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = cache_path.with_name(cache_path.name + ".tmp")
-
-        try:
-            with open(tmp_path, "wb") as fp:
-                np.savez_compressed(
-                    fp,
-                    embedding=np.asarray(embedding, dtype=np.float32),
-                    det_score=np.float32(det_score),
-                )
-            os.replace(str(tmp_path), str(cache_path))
-            self.stats["writes"] += 1
-        except Exception:
-            self.stats["write_errors"] += 1
-            try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except Exception:
-                pass
-
-
 def stable_post_bucket(post_id: str, bucket_count: int) -> int:
     if bucket_count <= 1:
         return 0
@@ -519,128 +374,56 @@ def load_references_from_root(
     return references
 
 
-def load_references_from_manifest(
-    manifest_parquet: str,
-    base_dir: Path,
-) -> Dict[str, List[str]]:
-    path = resolve_path(manifest_parquet, base_dir)
-    if not path.exists():
-        raise FileNotFoundError(f"references manifest parquet not found: {manifest_parquet}")
-
-    pf = pq.ParquetFile(str(path))
-    source_columns = set(pf.schema.names)
-
-    id_column = None
-    for candidate in ("reference_id", "person_id"):
-        if candidate in source_columns:
-            id_column = candidate
-            break
-
-    path_column = None
-    for candidate in ("reference_image_path", "image_path"):
-        if candidate in source_columns:
-            path_column = candidate
-            break
-
-    if id_column is None or path_column is None:
-        raise ValueError(
-            "references manifest parquet must contain one id column "
-            "(reference_id/person_id) and one path column "
-            "(reference_image_path/image_path)"
-        )
-
-    references: Dict[str, List[str]] = defaultdict(list)
-    dedupe: Dict[str, set] = defaultdict(set)
-    row_count = 0
-    for batch in pf.iter_batches(batch_size=200_000, columns=[id_column, path_column]):
-        rows = batch.to_pydict()
-        ids = rows[id_column]
-        paths = rows[path_column]
-        for reference_id_raw, image_path_raw in zip(ids, paths):
-            row_count += 1
-            reference_id = clean_optional_text(str(reference_id_raw) if reference_id_raw is not None else None)
-            image_path = clean_optional_text(str(image_path_raw) if image_path_raw is not None else None)
-            if reference_id is None or image_path is None:
-                continue
-            if image_path in dedupe[reference_id]:
-                continue
-            dedupe[reference_id].add(image_path)
-            references[reference_id].append(image_path)
-
-    if not references:
-        print(f"[warn] references manifest has no valid rows: {path}")
-        return {}
-
-    ordered: Dict[str, List[str]] = {}
-    for reference_id in sorted(references.keys()):
-        ordered[reference_id] = sorted(references[reference_id], key=lambda x: x.lower())
-
-    print(
-        f"[DEBUG] Loaded {len(ordered)} references from manifest "
-        f"({row_count} raw rows): {path}"
-    )
-    return ordered
-
-
 def load_references(args: argparse.Namespace, base_dir: Path) -> Dict[str, List[str]]:
     print(f"[DEBUG] Starting reference loading...")
     references: Dict[str, List[str]] = {}
 
-    if args.references_manifest_parquet:
-        print(f"[DEBUG] Loading references from manifest: {args.references_manifest_parquet}")
-        references = load_references_from_manifest(args.references_manifest_parquet, base_dir)
-        if args.references_csv or args.references_root or args.reference_image:
-            print(
-                "[warn] references-manifest-parquet is set; "
-                "skip references-csv/references-root/reference-image sources"
-            )
-    else:
-        if args.references_csv:
-            print(f"[DEBUG] Loading references from CSV: {args.references_csv}")
-            with open(args.references_csv, "r", encoding="utf-8-sig", newline="") as fp:
-                reader = csv.DictReader(fp)
-                if reader.fieldnames is None:
-                    raise ValueError(f"CSV has no header: {args.references_csv}")
+    if args.references_csv:
+        print(f"[DEBUG] Loading references from CSV: {args.references_csv}")
+        with open(args.references_csv, "r", encoding="utf-8-sig", newline="") as fp:
+            reader = csv.DictReader(fp)
+            if reader.fieldnames is None:
+                raise ValueError(f"CSV has no header: {args.references_csv}")
 
-                id_column = None
-                for candidate in ("reference_id", "person_id"):
-                    if candidate in reader.fieldnames:
-                        id_column = candidate
-                        break
+            id_column = None
+            for candidate in ("reference_id", "person_id"):
+                if candidate in reader.fieldnames:
+                    id_column = candidate
+                    break
 
-                path_column = None
-                for candidate in ("reference_image_path", "image_path"):
-                    if candidate in reader.fieldnames:
-                        path_column = candidate
-                        break
+            path_column = None
+            for candidate in ("reference_image_path", "image_path"):
+                if candidate in reader.fieldnames:
+                    path_column = candidate
+                    break
 
-                if id_column is None or path_column is None:
-                    raise ValueError(
-                        "references CSV must contain one id column "
-                        "(reference_id/person_id) and one path column "
-                        "(reference_image_path/image_path)"
-                    )
+            if id_column is None or path_column is None:
+                raise ValueError(
+                    "references CSV must contain one id column "
+                    "(reference_id/person_id) and one path column "
+                    "(reference_image_path/image_path)"
+                )
 
-                row_count = 0
-                for row in reader:
-                    row_count += 1
-                    reference_id = (row.get(id_column) or "").strip()
-                    reference_path = (row.get(path_column) or "").strip()
-                    add_reference_path(references, reference_id, reference_path)
-                    if row_count % 1000 == 0:
-                        print(f"[DEBUG] Processed {row_count} CSV rows")
-            print(f"[DEBUG] Loaded {len(references)} references from CSV")
+            row_count = 0
+            for row in reader:
+                row_count += 1
+                reference_id = (row.get(id_column) or "").strip()
+                reference_path = (row.get(path_column) or "").strip()
+                add_reference_path(references, reference_id, reference_path)
+                if row_count % 1000 == 0:
+                    print(f"[DEBUG] Processed {row_count} CSV rows")
+        print(f"[DEBUG] Loaded {len(references)} references from CSV")
 
-        if args.reference_image:
-            reference_id = (args.reference_id or Path(args.reference_image).stem).strip()
-            add_reference_path(references, reference_id, args.reference_image)
+    if args.reference_image:
+        reference_id = (args.reference_id or Path(args.reference_image).stem).strip()
+        add_reference_path(references, reference_id, args.reference_image)
 
-        if args.references_root:
-            root_refs = load_references_from_root(args.references_root, base_dir)
-            for reference_id, paths in root_refs.items():
-                references.setdefault(reference_id, [])
-                for path in paths:
-                    add_reference_path(references, reference_id, path)
+    if args.references_root:
+        root_refs = load_references_from_root(args.references_root, base_dir)
+        for reference_id, paths in root_refs.items():
+            references.setdefault(reference_id, [])
+            for path in paths:
+                add_reference_path(references, reference_id, path)
 
     if not references:
         raise ValueError("No references loaded")
@@ -714,76 +497,6 @@ def load_post_images_from_csv(
         post_images[post_id].append((image_id, image_path))
     for post_id in post_images:
         post_images[post_id].sort(key=lambda x: x[0])
-    return post_images
-
-
-def load_post_images_from_manifest(
-    manifest_parquet: str,
-    base_dir: Path,
-    target_post_ids: set,
-) -> Dict[str, List[Tuple[str, str]]]:
-    path = resolve_path(manifest_parquet, base_dir)
-    if not path.exists():
-        raise FileNotFoundError(f"post images manifest parquet not found: {manifest_parquet}")
-
-    pf = pq.ParquetFile(str(path))
-    source_columns = set(pf.schema.names)
-    if "post_id" not in source_columns:
-        raise ValueError("post images manifest parquet must contain post_id")
-
-    path_column = None
-    for candidate in ("post_image_path", "image_path"):
-        if candidate in source_columns:
-            path_column = candidate
-            break
-    if path_column is None:
-        raise ValueError(
-            "post images manifest parquet must contain one path column "
-            "(post_image_path/image_path)"
-        )
-
-    image_id_column = "post_image_id" if "post_image_id" in source_columns else None
-
-    requested_columns = ["post_id", path_column]
-    if image_id_column is not None:
-        requested_columns.append(image_id_column)
-
-    post_images: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
-    dedupe: Dict[str, set] = defaultdict(set)
-
-    row_count = 0
-    for batch in pf.iter_batches(batch_size=200_000, columns=requested_columns):
-        data = batch.to_pydict()
-        post_ids = data["post_id"]
-        image_paths = data[path_column]
-        image_ids = data[image_id_column] if image_id_column is not None else [None] * len(post_ids)
-
-        for post_id_raw, image_path_raw, image_id_raw in zip(post_ids, image_paths, image_ids):
-            row_count += 1
-            post_id = clean_optional_text(str(post_id_raw) if post_id_raw is not None else None)
-            image_path = clean_optional_text(str(image_path_raw) if image_path_raw is not None else None)
-            if post_id is None or image_path is None:
-                continue
-            if post_id not in target_post_ids:
-                continue
-
-            image_id = clean_optional_text(str(image_id_raw) if image_id_raw is not None else None)
-            if image_id is None:
-                image_id = Path(image_path).name
-
-            key = (image_id, image_path)
-            if key in dedupe[post_id]:
-                continue
-            dedupe[post_id].add(key)
-            post_images[post_id].append((image_id, image_path))
-
-    for post_id in post_images:
-        post_images[post_id].sort(key=lambda x: x[0])
-
-    print(
-        f"[DEBUG] Loaded post images from manifest: posts={len(post_images)}, "
-        f"rows={row_count}, manifest={path}"
-    )
     return post_images
 
 
@@ -1599,13 +1312,6 @@ class SQLiteStateStore:
         self.conn.execute("DELETE FROM task_state")
         self.conn.execute("DELETE FROM run_meta")
 
-    def reset_stage(self, stage: str) -> int:
-        cur = self.conn.execute(
-            "DELETE FROM task_state WHERE stage = ?",
-            (stage,),
-        )
-        return int(cur.rowcount or 0)
-
     def get_meta(self, key: str) -> Optional[str]:
         row = self.conn.execute(
             "SELECT value FROM run_meta WHERE key = ?",
@@ -1720,13 +1426,6 @@ class SQLiteStateStore:
             result[str(status)] = int(count)
         return result
 
-    def stage_total(self, stage: str) -> int:
-        row = self.conn.execute(
-            "SELECT COUNT(*) FROM task_state WHERE stage = ?",
-            (stage,),
-        ).fetchone()
-        return int(row[0]) if row is not None else 0
-
     def close(self) -> None:
         self.conn.close()
 
@@ -1742,7 +1441,6 @@ def load_reference_embeddings(
     base_dir: Path,
     detect_passes: Sequence[DetectPass],
     args: argparse.Namespace,
-    reference_cache: Optional[ReferenceEmbeddingCache] = None,
 ) -> Dict[str, ReferenceInfo]:
     result: Dict[str, ReferenceInfo] = {}
     total_refs = len(references)
@@ -1770,15 +1468,6 @@ def load_reference_embeddings(
         no_embedding_count = 0
 
         for resolved in resolved_paths:
-            if reference_cache is not None:
-                cached = reference_cache.load(reference_id, resolved)
-                if cached is not None:
-                    cached_embedding, cached_det_score = cached
-                    embeddings.append(cached_embedding.astype(np.float32))
-                    info.valid_image_paths.append(resolved)
-                    info.valid_det_scores.append(float(cached_det_score))
-                    continue
-
             image = cv2.imread(resolved)
             if image is None:
                 read_error_count += 1
@@ -1805,16 +1494,9 @@ def load_reference_embeddings(
 
             embeddings.append(embedding.astype(np.float32))
             info.valid_image_paths.append(resolved)
-            det_score = float(getattr(best_face, "det_score", 0.0) or 0.0)
-            info.valid_det_scores.append(det_score)
-
-            if reference_cache is not None:
-                reference_cache.save(
-                    reference_id=reference_id,
-                    image_path=resolved,
-                    embedding=embedding,
-                    det_score=det_score,
-                )
+            info.valid_det_scores.append(
+                float(getattr(best_face, "det_score", 0.0) or 0.0)
+            )
 
         total_images = len(resolved_paths)
         if embeddings:
@@ -1845,26 +1527,6 @@ def load_reference_embeddings(
     error_count = total_refs - ok_count
     print(f"[DEBUG] Reference loading complete: {ok_count}/{total_refs} OK, {error_count} errors")
     return result
-
-
-def build_unloaded_reference_info(
-    reference_id: str,
-    raw_paths: Sequence[str],
-    base_dir: Path,
-    reason: str,
-) -> ReferenceInfo:
-    resolved_paths = [str(resolve_path(path_text, base_dir)) for path_text in raw_paths]
-    return ReferenceInfo(
-        reference_id=reference_id,
-        raw_paths=list(raw_paths),
-        resolved_paths=resolved_paths,
-        valid_image_paths=[],
-        valid_det_scores=[],
-        embedding_matrix=None,
-        embedding_norms=None,
-        status="NOT_LOADED",
-        error_message=reason,
-    )
 
 
 # -----------------------------------------------------------------------------
@@ -2678,7 +2340,6 @@ def run_match_stage(
     state: SQLiteStateStore,
     base_dir: Path,
     model_pack: str,
-    references_raw: Dict[str, List[str]],
     reference_infos: Dict[str, ReferenceInfo],
     post_to_refs: Dict[str, List[str]],
     post_images: Dict[str, List[Tuple[str, str]]],
@@ -2708,31 +2369,10 @@ def run_match_stage(
         "images_processed": 0,
         "rows_written": 0,
         "pairs_without_images": 0,
-        "post_no_images_rows_emitted": 0,
         "decision_counts": defaultdict(int),
     }
 
     start = time.time()
-    unloaded_reference_cache: Dict[str, ReferenceInfo] = {}
-
-    def get_reference_info(reference_id: str) -> ReferenceInfo:
-        reference = reference_infos.get(reference_id)
-        if reference is not None:
-            return reference
-
-        if reference_id in unloaded_reference_cache:
-            return unloaded_reference_cache[reference_id]
-
-        raw_paths = references_raw.get(reference_id, [])
-        unloaded = build_unloaded_reference_info(
-            reference_id=reference_id,
-            raw_paths=raw_paths,
-            base_dir=base_dir,
-            reason="reference embedding not loaded for this run scope",
-        )
-        unloaded_reference_cache[reference_id] = unloaded
-        return unloaded
-
     posts = sorted(post_to_refs.keys())
     posts_by_bucket: Dict[int, List[str]] = defaultdict(list)
     for post_id in posts:
@@ -2767,13 +2407,8 @@ def run_match_stage(
                         stats["tasks_skipped_done"] += 1
                         continue
                     try:
-                        if not args.emit_post_no_images_rows:
-                            state.mark_done(stage, task_key)
-                            stats["tasks_processed"] += 1
-                            continue
-
                         for ref_id in refs:
-                            reference = get_reference_info(ref_id)
+                            reference = reference_infos[ref_id]
                             row = make_result_base_row(
                                 run_ctx=run_ctx,
                                 args=args,
@@ -2793,7 +2428,6 @@ def run_match_stage(
                             row["error_message"] = "no post image row found for post_id"
                             result_sink.write_row(row)
                             stats["rows_written"] += 1
-                            stats["post_no_images_rows_emitted"] += 1
                             stats["decision_counts"][row["decision"]] += 1
                         state.mark_done(stage, task_key)
                         stats["tasks_processed"] += 1
@@ -2817,7 +2451,7 @@ def run_match_stage(
                     try:
                         if cache_item is None:
                             for ref_id in refs:
-                                reference = get_reference_info(ref_id)
+                                reference = reference_infos[ref_id]
                                 row = make_result_base_row(
                                     run_ctx=run_ctx,
                                     args=args,
@@ -2867,7 +2501,7 @@ def run_match_stage(
                             image_shape = (int(image_height), int(image_width))
 
                         def handle_reference(ref_id: str) -> List[dict]:
-                            reference = get_reference_info(ref_id)
+                            reference = reference_infos[ref_id]
                             base_row = make_result_base_row(
                                 run_ctx=run_ctx,
                                 args=args,
@@ -2966,62 +2600,17 @@ def run_match_stage(
 # -----------------------------------------------------------------------------
 
 
-def compute_input_key(args: argparse.Namespace, base_dir: Path) -> str:
-    if args.references_manifest_parquet:
-        reference_source = {
-            "kind": "references-manifest-parquet",
-            "path": str(resolve_path(args.references_manifest_parquet, base_dir)),
-        }
-    else:
-        reference_source = {
-            "kind": "references-mixed",
-            "references_csv": str(resolve_path(args.references_csv, base_dir))
-            if args.references_csv
-            else None,
-            "references_root": str(resolve_path(args.references_root, base_dir))
-            if args.references_root
-            else None,
-            "reference_image": str(resolve_path(args.reference_image, base_dir))
-            if args.reference_image
-            else None,
-        }
-
-    if args.post_images_manifest_parquet:
-        post_source = {
-            "kind": "post-images-manifest-parquet",
-            "path": str(resolve_path(args.post_images_manifest_parquet, base_dir)),
-        }
-    elif args.post_images_csv:
-        post_source = {
-            "kind": "post-images-csv",
-            "path": str(resolve_path(args.post_images_csv, base_dir)),
-        }
-    else:
-        post_source = {
-            "kind": "posts-root",
-            "path": str(resolve_path(args.posts_root, base_dir)) if args.posts_root else None,
-        }
-
+def compute_run_key(args: argparse.Namespace, base_dir: Path) -> str:
     payload = {
-        "reference_source": reference_source,
+        "run_mode": args.run_mode,
+        "references_csv": str(resolve_path(args.references_csv, base_dir)) if args.references_csv else None,
+        "references_root": str(resolve_path(args.references_root, base_dir)) if args.references_root else None,
+        "reference_image": str(resolve_path(args.reference_image, base_dir)) if args.reference_image else None,
         "pairs_csv": str(resolve_path(args.pairs_csv, base_dir)) if args.pairs_csv else None,
-        "post_source": post_source,
+        "post_images_csv": str(resolve_path(args.post_images_csv, base_dir)) if args.post_images_csv else None,
+        "posts_root": str(resolve_path(args.posts_root, base_dir)) if args.posts_root else None,
         "model_pack": args.model_pack,
         "model_root": str(resolve_path(args.model_root, base_dir)),
-    }
-    return stable_hash(payload)
-
-
-def compute_stage_keys(
-    args: argparse.Namespace,
-    base_dir: Path,
-    input_key: str,
-) -> Dict[str, str]:
-    payload_ref = {
-        "input_key": input_key,
-        "reference_scope": args.reference_scope,
-        "reference_cache_enabled": args.reference_cache,
-        "reference_cache_root": str(resolve_path(args.reference_cache_root, base_dir)),
         "det_sizes": args.det_sizes,
         "det_mode": args.det_mode,
         "det_thresh": args.det_thresh,
@@ -3029,55 +2618,33 @@ def compute_stage_keys(
         "reference_det_thresh": args.reference_det_thresh,
         "reference_pad_ratios": args.reference_pad_ratios,
         "reference_small_side_threshold": args.reference_small_side_threshold,
-        "dedupe_iou": args.dedupe_iou,
-        "min_face_area_ratio": args.min_face_area_ratio,
-        "max_bbox_aspect": args.max_bbox_aspect,
-    }
-    payload_cache = {
-        "input_key": input_key,
-        "det_sizes": args.det_sizes,
-        "det_mode": args.det_mode,
-        "det_thresh": args.det_thresh,
-        "det_thresh_fallback": args.det_thresh_fallback,
-        "enable_flip_pass": args.enable_flip_pass,
-        "max_faces_per_image": args.max_faces_per_image,
-        "dedupe_iou": args.dedupe_iou,
-        "min_face_area_ratio": args.min_face_area_ratio,
-        "max_bbox_aspect": args.max_bbox_aspect,
-        "cache_bucket_count": args.cache_bucket_count,
-    }
-    payload_match = {
-        "input_key": input_key,
-        "reference_scope": args.reference_scope,
         "reference_agg": args.reference_agg,
         "match_threshold": args.match_threshold,
         "suspect_threshold": args.suspect_threshold,
         "emit_all_faces": args.emit_all_faces,
-        "emit_post_no_images_rows": args.emit_post_no_images_rows,
         "cache_bucket_count": args.cache_bucket_count,
+        "gpu_device_ids": args.gpu_device_ids_list,
+        "gpu_task_split": args.gpu_task_split,
     }
-    return {
-        "ref_embed": stable_hash(payload_ref),
-        "cache": stable_hash(payload_cache),
-        "match": stable_hash(payload_match),
-    }
+    text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha1(text.encode("utf-8")).hexdigest()
 
 
 def init_or_resume_run_context(
     args: argparse.Namespace,
     state: SQLiteStateStore,
     base_dir: Path,
-    input_key: str,
+    run_key: str,
 ) -> RunContext:
-    existing_input_key = state.get_meta("input_key")
-    if existing_input_key is not None and existing_input_key != input_key and args.resume:
+    existing_run_key = state.get_meta("run_key")
+    if existing_run_key is not None and existing_run_key != run_key and args.resume:
         raise ValueError(
-            "State DB input_key mismatch. Input/config changed while --resume is enabled. "
+            "State DB run_key mismatch. Input/config changed while --resume is enabled. "
             "Use --no-resume or a different --state-db."
         )
 
-    if existing_input_key is None:
-        state.set_meta("input_key", input_key)
+    if existing_run_key is None:
+        state.set_meta("run_key", run_key)
 
     context_text = state.get_meta("run_context")
     if context_text and args.resume:
@@ -3102,42 +2669,6 @@ def init_or_resume_run_context(
     return context
 
 
-def prepare_stage_resume(
-    args: argparse.Namespace,
-    state: SQLiteStateStore,
-    stage: str,
-    stage_key: str,
-) -> None:
-    meta_key = f"stage_key:{stage}"
-    existing_stage_key = state.get_meta(meta_key)
-
-    if existing_stage_key is None:
-        existing_rows = state.stage_total(stage)
-        if args.resume and existing_rows > 0:
-            removed = state.reset_stage(stage)
-            print(
-                f"[warn] stage '{stage}' has legacy task rows without stage_key; "
-                f"reset {removed} rows"
-            )
-        state.set_meta(meta_key, stage_key)
-        return
-
-    if existing_stage_key == stage_key:
-        return
-
-    if args.resume and args.strict_stage_key:
-        raise ValueError(
-            f"Stage key mismatch for stage '{stage}' while --resume is enabled. "
-            "Use --no-resume or disable strict-stage-key, or use a different --state-db."
-        )
-
-    removed = state.reset_stage(stage)
-    state.set_meta(meta_key, stage_key)
-    print(
-        f"[warn] stage '{stage}' key changed; reset {removed} task rows to ensure correctness"
-    )
-
-
 def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
     if not args.output_parquet:
         return
@@ -3150,14 +2681,12 @@ def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
 
 def normalize_args(args: argparse.Namespace) -> None:
     args.references_csv = clean_optional_text(args.references_csv)
-    args.references_manifest_parquet = clean_optional_text(args.references_manifest_parquet)
     args.references_root = clean_optional_text(args.references_root)
     args.reference_image = clean_optional_text(args.reference_image)
     args.reference_id = clean_optional_text(args.reference_id)
 
     args.pairs_csv = clean_optional_text(args.pairs_csv)
     args.post_images_csv = clean_optional_text(args.post_images_csv)
-    args.post_images_manifest_parquet = clean_optional_text(args.post_images_manifest_parquet)
     args.posts_root = clean_optional_text(args.posts_root)
 
     args.output_root = clean_optional_text(args.output_root)
@@ -3168,10 +2697,6 @@ def normalize_args(args: argparse.Namespace) -> None:
     args.state_db = clean_optional_text(args.state_db)
     args.model_root = clean_optional_text(args.model_root)
     args.path_base = clean_optional_text(args.path_base) or "."
-    args.reference_scope = clean_optional_text(args.reference_scope) or "active-posts"
-    args.reference_cache_root = (
-        clean_optional_text(args.reference_cache_root) or "output/reference_embedding_cache"
-    )
 
     args.gpu_device_ids = clean_optional_text(args.gpu_device_ids) or "0"
     parsed_gpu_ids = parse_int_list(args.gpu_device_ids)
@@ -3186,25 +2711,17 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.run_mode not in RUN_MODES:
         raise ValueError(f"Invalid run-mode: {args.run_mode}")
 
-    if not (
-        args.references_manifest_parquet
-        or args.references_csv
-        or args.references_root
-        or args.reference_image
-    ):
+    if not (args.references_csv or args.references_root or args.reference_image):
         raise ValueError(
             "At least one reference source is required: "
-            "--references-manifest-parquet or --references-root or --references-csv or --reference-image"
+            "--references-root or --references-csv or --reference-image"
         )
 
     if not args.pairs_csv:
         raise ValueError("pairs-csv is required")
 
-    if not (args.post_images_manifest_parquet or args.post_images_csv or args.posts_root):
-        raise ValueError(
-            "One post source is required: "
-            "--post-images-manifest-parquet or --post-images-csv or --posts-root"
-        )
+    if not (args.post_images_csv or args.posts_root):
+        raise ValueError("One post source is required: --post-images-csv or --posts-root")
 
     if args.suspect_threshold > args.match_threshold:
         raise ValueError("suspect-threshold must be <= match-threshold")
@@ -3232,12 +2749,6 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if not args.state_db:
         raise ValueError("state-db is required")
-
-    if args.reference_scope not in {"active-posts", "all-pairs"}:
-        raise ValueError("reference-scope must be one of: active-posts, all-pairs")
-
-    if args.reference_cache and not args.reference_cache_root:
-        raise ValueError("reference-cache-root is required when reference cache is enabled")
 
     if args.prefetch_workers <= 0:
         raise ValueError("prefetch-workers must be > 0")
@@ -3279,24 +2790,6 @@ def parse_args() -> argparse.Namespace:
         default=cfg_pipeline["resume"],
         help="Enable resume from SQLite state",
     )
-    parser.add_argument(
-        "--strict-stage-key",
-        action=argparse.BooleanOptionalAction,
-        default=cfg_pipeline["strict_stage_key"],
-        help="Fail on stage-key mismatch when resuming",
-    )
-    parser.add_argument(
-        "--reference-scope",
-        choices=["active-posts", "all-pairs"],
-        default=cfg_pipeline["reference_scope"],
-        help="Reference embedding scope: refs linked to active posts or all pairs",
-    )
-    parser.add_argument(
-        "--reference-cache",
-        action=argparse.BooleanOptionalAction,
-        default=cfg_pipeline["reference_cache_enabled"],
-        help="Enable persistent reference embedding cache",
-    )
 
     parser.add_argument("--path-base", default=cfg_inputs["path_base"])
     parser.add_argument("--state-db", default=cfg_pipeline["state_db"])
@@ -3309,25 +2802,16 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--log-every-images", type=int, default=cfg_pipeline["log_every_images"])
 
     parser.add_argument("--references-csv", default=cfg_inputs["references_csv"])
-    parser.add_argument(
-        "--references-manifest-parquet",
-        default=cfg_inputs["references_manifest_parquet"],
-    )
     parser.add_argument("--references-root", default=cfg_inputs["references_root"])
     parser.add_argument("--reference-image", default=cfg_inputs["reference_image"])
     parser.add_argument("--reference-id", default=cfg_inputs["reference_id"])
 
     parser.add_argument("--pairs-csv", default=cfg_inputs["pairs_csv"])
     parser.add_argument("--post-images-csv", default=cfg_inputs["post_images_csv"])
-    parser.add_argument(
-        "--post-images-manifest-parquet",
-        default=cfg_inputs["post_images_manifest_parquet"],
-    )
     parser.add_argument("--posts-root", default=cfg_inputs["posts_root"])
 
     parser.add_argument("--output-root", default=cfg_output["result_root"])
     parser.add_argument("--cache-root", default=cfg_output["cache_root"])
-    parser.add_argument("--reference-cache-root", default=cfg_output["reference_cache_root"])
     parser.add_argument("--cache-input-root", default=cfg_output["cache_input_root"])
     parser.add_argument("--output-meta-json", default=cfg_output["meta_json"])
     parser.add_argument(
@@ -3419,12 +2903,6 @@ def parse_args() -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=cfg_decision["emit_all_faces"],
     )
-    parser.add_argument(
-        "--emit-post-no-images-rows",
-        action=argparse.BooleanOptionalAction,
-        default=cfg_decision["emit_post_no_images_rows"],
-        help="Emit per-reference POST_NO_IMAGES rows when post has no images",
-    )
 
     return parser.parse_args()
 
@@ -3453,11 +2931,9 @@ def build_meta(
         "paths": paths,
         "config": {
             "references_csv": args.references_csv,
-            "references_manifest_parquet": args.references_manifest_parquet,
             "references_root": args.references_root,
             "pairs_csv": args.pairs_csv,
             "post_images_csv": args.post_images_csv,
-            "post_images_manifest_parquet": args.post_images_manifest_parquet,
             "posts_root": args.posts_root,
             "model_pack": args.model_pack,
             "model_root": args.model_root,
@@ -3477,12 +2953,7 @@ def build_meta(
             "match_threshold": args.match_threshold,
             "suspect_threshold": args.suspect_threshold,
             "emit_all_faces": args.emit_all_faces,
-            "emit_post_no_images_rows": args.emit_post_no_images_rows,
             "resume": args.resume,
-            "strict_stage_key": args.strict_stage_key,
-            "reference_scope": args.reference_scope,
-            "reference_cache_enabled": args.reference_cache,
-            "reference_cache_root": args.reference_cache_root,
             "state_db": args.state_db,
             "cache_bucket_count": args.cache_bucket_count,
             "prefetch_workers": args.prefetch_workers,
@@ -3512,7 +2983,6 @@ def main() -> None:
         raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
 
     args.model_root = str(resolve_path(args.model_root, base_dir))
-    args.reference_cache_root = str(resolve_path(args.reference_cache_root, base_dir))
     args.reference_pad_ratios = parse_float_list(args.reference_pad_ratios)
 
     det_sizes = parse_det_sizes(args.det_sizes)
@@ -3542,49 +3012,12 @@ def main() -> None:
         )
 
     target_post_ids = set(post_to_refs.keys())
-    if args.post_images_manifest_parquet:
-        if args.post_images_csv or args.posts_root:
-            print(
-                "[warn] post-images-manifest-parquet is set; "
-                "skip post-images-csv/posts-root sources"
-            )
-        post_images = load_post_images_from_manifest(
-            args.post_images_manifest_parquet,
-            base_dir,
-            target_post_ids,
-        )
-    elif args.post_images_csv:
+    if args.post_images_csv:
         post_images = load_post_images_from_csv(args.post_images_csv, target_post_ids)
     else:
         post_images = load_post_images_from_root(args.posts_root, target_post_ids)
 
     reference_image_total = sum(len(paths) for paths in references.values())
-
-    if args.reference_scope == "active-posts":
-        scoped_post_ids = sorted(
-            post_id
-            for post_id, images in post_images.items()
-            if images
-        )
-    else:
-        scoped_post_ids = sorted(post_to_refs.keys())
-
-    needed_reference_ids = sorted(
-        {
-            reference_id
-            for post_id in scoped_post_ids
-            for reference_id in post_to_refs.get(post_id, [])
-        }
-    )
-    references_for_embedding = {
-        reference_id: references[reference_id]
-        for reference_id in needed_reference_ids
-        if reference_id in references
-    }
-    scoped_reference_image_total = sum(
-        len(paths) for paths in references_for_embedding.values()
-    )
-
     image_tasks = build_image_tasks(post_to_refs, post_images)
 
     state_path = resolve_path(args.state_db, base_dir)
@@ -3593,37 +3026,21 @@ def main() -> None:
     if not args.resume:
         state.reset()
 
-    input_key = compute_input_key(args, base_dir)
-    stage_keys = compute_stage_keys(args, base_dir, input_key)
-    run_ctx = init_or_resume_run_context(args, state, base_dir, input_key)
+    run_key = compute_run_key(args, base_dir)
+    run_ctx = init_or_resume_run_context(args, state, base_dir, run_key)
 
     print("=" * 80)
     print("Batch Face Match")
     print("=" * 80)
     print(f"Run mode: {args.run_mode}")
     print(f"Resume: {args.resume}")
-    print(f"Input key: {input_key}")
     print(f"State DB: {state_path}")
     print(f"Run id: {run_ctx.run_id}")
     print(f"Run date: {run_ctx.run_date}")
     print(f"Result output: {run_ctx.result_run_dir}")
     print(f"Cache output: {run_ctx.cache_run_dir}")
-    if args.references_manifest_parquet:
-        print(f"References source: manifest ({args.references_manifest_parquet})")
-    else:
-        print("References source: csv/root/image")
-    if args.post_images_manifest_parquet:
-        print(f"Post source: manifest ({args.post_images_manifest_parquet})")
-    elif args.post_images_csv:
-        print(f"Post source: csv ({args.post_images_csv})")
-    else:
-        print(f"Post source: root ({args.posts_root})")
     print(f"References (people): {len(references)}")
     print(f"Reference images: {reference_image_total}")
-    print(
-        "Reference scope: "
-        f"{args.reference_scope} (people={len(references_for_embedding)}, images={scoped_reference_image_total})"
-    )
     print(f"Pairs (unique): {pair_count}")
     print(f"Pairs (duplicate removed): {duplicate_pairs}")
     print(f"Posts in pairs: {len(post_to_refs)}")
@@ -3642,95 +3059,48 @@ def main() -> None:
         print(f"  - {line}")
 
     reference_infos: Dict[str, ReferenceInfo] = {}
-    reference_cache_stats: Dict[str, int] = {}
     if args.run_mode in {"full", "match-from-cache"}:
-        prepare_stage_resume(
-            args=args,
-            state=state,
-            stage="ref_embed",
-            stage_key=stage_keys["ref_embed"],
-        )
-
         available = ort.get_available_providers()
         ref_device = None
         if "CUDAExecutionProvider" in available and args.gpu_device_ids_list:
             ref_device = int(args.gpu_device_ids_list[0])
 
-        reference_profile_signature = build_reference_profile_signature(
-            args=args,
-            detect_passes=detect_passes,
-        )
-        reference_cache = ReferenceEmbeddingCache(
-            root=Path(args.reference_cache_root),
-            enabled=bool(args.reference_cache),
-            profile_signature=reference_profile_signature,
+        app = init_model(
             model_pack=args.model_pack,
+            model_root=args.model_root,
+            first_det_size=det_sizes[0],
+            det_thresh=args.det_thresh,
+            cuda_device_id=ref_device,
+            allow_cpu_fallback=True,
         )
-
-        if references_for_embedding:
-            app = init_model(
-                model_pack=args.model_pack,
-                model_root=args.model_root,
-                first_det_size=det_sizes[0],
-                det_thresh=args.det_thresh,
-                cuda_device_id=ref_device,
-                allow_cpu_fallback=True,
-            )
-            reference_infos = load_reference_embeddings(
-                app=app,
-                references=references_for_embedding,
-                base_dir=base_dir,
-                detect_passes=detect_passes,
-                args=args,
-                reference_cache=reference_cache,
-            )
-        else:
-            print("[warn] No references selected for embedding in current scope")
-
-        reference_cache_stats = dict(reference_cache.stats)
-        if args.reference_cache:
-            print(
-                "Reference cache stats: "
-                f"hits={reference_cache_stats.get('hits', 0)} "
-                f"misses={reference_cache_stats.get('misses', 0)} "
-                f"writes={reference_cache_stats.get('writes', 0)}"
-            )
-
+        reference_infos = load_reference_embeddings(
+            app=app,
+            references=references,
+            base_dir=base_dir,
+            detect_passes=detect_passes,
+            args=args,
+        )
         ok_references = sum(1 for item in reference_infos.values() if item.status == "OK")
         ready_reference_images = sum(item.valid_count for item in reference_infos.values())
-        print(
-            f"Reference embeddings ready (people): "
-            f"{ok_references}/{len(references_for_embedding)}"
-        )
+        print(f"Reference embeddings ready (people): {ok_references}/{len(reference_infos)}")
         print(
             f"Reference embeddings ready (images): "
-            f"{ready_reference_images}/{scoped_reference_image_total}"
+            f"{ready_reference_images}/{reference_image_total}"
         )
 
     stats = {
         "run_id": run_ctx.run_id,
         "run_utc": run_ctx.run_utc,
-        "input_key": input_key,
-        "stage_keys": stage_keys,
         "references_total": len(references),
         "reference_images_total": reference_image_total,
-        "references_scoped_total": len(references_for_embedding),
-        "reference_images_scoped_total": scoped_reference_image_total,
         "pairs_total": pair_count,
         "tasks_total": len(image_tasks),
-        "reference_cache": reference_cache_stats,
         "cache": None,
         "match": None,
     }
 
     try:
         if args.run_mode in {"full", "cache-post-faces"}:
-            prepare_stage_resume(
-                args=args,
-                state=state,
-                stage="cache",
-                stage_key=stage_keys["cache"],
-            )
             print("-" * 80)
             print("Stage: cache-post-faces")
             print(f"[DEBUG] Starting cache stage with {len(image_tasks)} image tasks")
@@ -3751,12 +3121,6 @@ def main() -> None:
             print(f"[DEBUG] Cache stage stats: {cache_stats['task_state_counts']}")
 
         if args.run_mode in {"full", "match-from-cache"}:
-            prepare_stage_resume(
-                args=args,
-                state=state,
-                stage="match",
-                stage_key=stage_keys["match"],
-            )
             print("-" * 80)
             print("Stage: match-from-cache")
             print(f"[DEBUG] Posts to process: {len(post_to_refs)}")
@@ -3780,7 +3144,6 @@ def main() -> None:
                 state=state,
                 base_dir=base_dir,
                 model_pack=args.model_pack,
-                references_raw=references,
                 reference_infos=reference_infos,
                 post_to_refs=post_to_refs,
                 post_images=post_images,
@@ -3818,17 +3181,6 @@ def main() -> None:
             "state_db": str(resolve_path(args.state_db, base_dir)),
             "result_run_dir": run_ctx.result_run_dir,
             "cache_run_dir": run_ctx.cache_run_dir,
-            "references_manifest_parquet": str(
-                resolve_path(args.references_manifest_parquet, base_dir)
-            )
-            if args.references_manifest_parquet
-            else None,
-            "post_images_manifest_parquet": str(
-                resolve_path(args.post_images_manifest_parquet, base_dir)
-            )
-            if args.post_images_manifest_parquet
-            else None,
-            "reference_cache_root": args.reference_cache_root,
             "cache_input_root": str(resolve_path(args.cache_input_root, base_dir))
             if args.cache_input_root
             else run_ctx.cache_run_dir,
