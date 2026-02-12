@@ -96,7 +96,7 @@ CONFIG = {
         "result_root": "output/match_results",
         "cache_root": "output/post_face_cache",
         "annotated_image_root": "output/match_annotated_images",
-        "emit_annotated_images": False,
+        "emit_annotated_images": True,
         "reference_cache_root": "output/reference_embedding_cache",
         "cache_input_root": None,
         "meta_json": "output/match_run_meta.json",
@@ -120,7 +120,7 @@ CONFIG = {
         "prefetch_workers": 48,
         "prefetch_inflight": 512,
         "match_workers": 48,
-        "gpu_device_ids": "0,1,2,3",
+        "gpu_device_ids": "0,1",
         "gpu_task_split": "post-hash",  # post-hash | round-robin
         "gpu_result_queue_size": 512,
     },
