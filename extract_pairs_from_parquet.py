@@ -33,9 +33,7 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
-
 
 # -----------------------------------------------------------------------------
 # Config Zone
@@ -44,19 +42,19 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 CONFIG = {
     "inputs": {
         # Source parquet mapping table (required)
-        "links_parquet": "input/model_post_links.parquet",
+        "links_parquet": "/mnt/media_assets/insightface/media_items_post_links.parquet",
         # Optional for folder validation / manifest build
-        "ref_root": "input/ref_people",
-        "post_root": "input/post",
+        "ref_root": "/mnt/media_assets/insightface/input/ref",
+        "post_root": "/mnt/media_assets/insightface/input/test_post",
     },
     "outputs": {
         # Required
-        "pairs_csv": "input/pairs.csv",
+        "pairs_csv": "/mnt/media_assets/insightface/input/pairs_test.csv",
         # Optional report
-        "report_json": "output/extract_report.json",
+        "report_json": "/mnt/media_assets/insightface/output/extract_report_test.json",
         # Optional manifests for batch_face_match.py manifest mode
-        "ref_manifest_parquet": "input/ref_images_manifest.parquet",
-        "post_manifest_parquet": "input/post_images_manifest.parquet",
+        "ref_manifest_parquet": "/mnt/media_assets/insightface/input/ref_images_manifest.parquet",
+        "post_manifest_parquet": "/mnt/media_assets/insightface/input/test_post_images_manifest.parquet",
     },
     "columns": {
         "model_column": "model_name",
@@ -74,14 +72,12 @@ CONFIG = {
     },
 }
 
-
 @dataclass
 class FolderScan:
     folder_count: int
     folders_with_images: int
     image_count: int
     image_count_by_folder: Dict[str, int]
-
 
 @dataclass
 class ExtractStats:
@@ -96,14 +92,12 @@ class ExtractStats:
     duplicate_pairs_dropped: int = 0
     output_rows: int = 0
 
-
 @dataclass
 class ManifestStats:
     folder_candidates: int = 0
     folders_scanned: int = 0
     missing_folders: int = 0
     image_rows: int = 0
-
 
 def parse_args() -> argparse.Namespace:
     cfg_inputs = CONFIG["inputs"]
@@ -211,7 +205,6 @@ def parse_args() -> argparse.Namespace:
     )
     return parser.parse_args()
 
-
 def clean_optional_text(value: Optional[str]) -> Optional[str]:
     if value is None:
         return None
@@ -221,7 +214,6 @@ def clean_optional_text(value: Optional[str]) -> Optional[str]:
     if text.lower() == "none":
         return None
     return text
-
 
 def normalize_args(args: argparse.Namespace) -> None:
     args.links_parquet = clean_optional_text(args.links_parquet)
@@ -235,7 +227,6 @@ def normalize_args(args: argparse.Namespace) -> None:
     args.post_column = clean_optional_text(args.post_column) or "post_id"
     args.encoding = clean_optional_text(args.encoding) or "utf-8"
 
-
 def validate_args(args: argparse.Namespace) -> None:
     if not args.links_parquet:
         raise ValueError("links-parquet is required")
@@ -246,7 +237,6 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.log_every_rows < 0:
         raise ValueError("log-every-rows must be >= 0")
 
-
 def normalize_text(value: object) -> Optional[str]:
     if value is None:
         return None
@@ -254,7 +244,6 @@ def normalize_text(value: object) -> Optional[str]:
     if not text:
         return None
     return text
-
 
 def count_images_in_folder(folder: Path, recursive: bool) -> int:
     if recursive:
@@ -268,7 +257,6 @@ def count_images_in_folder(folder: Path, recursive: bool) -> int:
         if path.suffix.lower() in IMAGE_EXTS:
             count += 1
     return count
-
 
 def scan_image_folders(root: Path, recursive: bool) -> FolderScan:
     if not root.exists():
@@ -298,7 +286,6 @@ def scan_image_folders(root: Path, recursive: bool) -> FolderScan:
         image_count=image_count,
         image_count_by_folder=image_count_by_folder,
     )
-
 
 class PairStore:
     def __init__(self, db_path: Path) -> None:
@@ -348,10 +335,8 @@ class PairStore:
     def close(self) -> None:
         self.conn.close()
 
-
 def top_counter(counter: Counter, limit: int = 20) -> List[Tuple[str, int]]:
     return [(str(k), int(v)) for k, v in counter.most_common(limit)]
-
 
 def iter_image_paths(folder: Path, recursive: bool) -> Iterable[Path]:
     if recursive:
@@ -367,7 +352,6 @@ def iter_image_paths(folder: Path, recursive: bool) -> Iterable[Path]:
     for path in image_paths:
         yield path
 
-
 def iter_target_folder_ids(root: Path, target_ids: Optional[Set[str]]) -> Iterable[str]:
     if target_ids is None:
         folders = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name)
@@ -380,7 +364,6 @@ def iter_target_folder_ids(root: Path, target_ids: Optional[Set[str]]) -> Iterab
     for folder_id in sorted(target_ids):
         if folder_id:
             yield folder_id
-
 
 def write_reference_manifest_parquet(
     ref_root: Path,
@@ -440,7 +423,6 @@ def write_reference_manifest_parquet(
             writer.close()
 
     return stats
-
 
 def write_post_manifest_parquet(
     post_root: Path,
@@ -503,7 +485,6 @@ def write_post_manifest_parquet(
             writer.close()
 
     return stats
-
 
 def main() -> None:
     args = parse_args()
@@ -879,7 +860,6 @@ def main() -> None:
         with open(output_report_json, "w", encoding="utf-8") as fp:
             json.dump(report, fp, ensure_ascii=False, indent=2)
         print(f"output report json          : {output_report_json}")
-
 
 if __name__ == "__main__":
     main()

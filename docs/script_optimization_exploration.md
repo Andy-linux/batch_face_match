@@ -176,8 +176,20 @@
 
 ### M3
 
-1. 参考阶段多 GPU 并行。
-2. 目录扫描索引化与更多可观测指标。
+1. 参考阶段多 GPU 并行（已完成 P0）。
+2. 目录扫描索引化与更多可观测指标（索引化已由 manifest 方案落地一版）。
+
+M3-P0 当前落地项：
+
+- 参考 embedding 阶段复用多 worker 架构，按 `gpu_task_split` 分片到多卡。
+- 启动时打印 ref 阶段 `providers / requested GPUs / usable GPUs / device split`。
+- 输出 ref 阶段统计到 meta：
+  - `references_per_second`
+  - `images_per_second`
+  - `gpu_worker_assignments`
+  - `gpu_worker_processed_refs`
+  - `gpu_worker_processed_images`
+  - `status_counts`
 
 ---
 
