@@ -1,4 +1,4 @@
-"""
+﻿"""
 Batch face matching pipeline for reference-post workloads.
 
 Highlights:
@@ -94,16 +94,16 @@ CONFIG = {
         # 2) Fallback mixed mode: use references_root / references_csv / reference_image
         "references_manifest_parquet": "input/ref_images_manifest.parquet",
         "references_csv": None,
-        "references_root": None,
-        "reference_image": None,
+        "references_root": "input/ref",
+        "reference_image": "input/test_post",
         "reference_id": None,
-        "pairs_csv": "input/pairs.csv",
+        "pairs_csv": "input/pairs_test.csv",
         # Post source strategy:
         # 1) Preferred large-scale mode: set post_images_manifest_parquet
         # 2) Fallback mode: use post_images_csv or posts_root
-        "post_images_manifest_parquet": "input/post_images_manifest.parquet",
+        "post_images_manifest_parquet": "input/test_post_images_manifest.parquet",
         "post_images_csv": None,
-        "posts_root": None,
+        "posts_root": "input/test_post",
         "path_base": ".",
     },
     "pipeline": {
@@ -121,7 +121,7 @@ CONFIG = {
         "result_root": "output/match_results",
         "cache_root": "output/post_face_cache",
         "annotated_image_root": "output/match_annotated_images",
-        "emit_annotated_images": False,
+        "emit_annotated_images": True,
         "reference_cache_root": "output/reference_embedding_cache",
         "cache_input_root": None,
         "meta_json": "output/match_run_meta.json",
@@ -146,7 +146,7 @@ CONFIG = {
         "cache_http_retries": 2,
         "cache_http_backoff": 0.3,
         "match_workers": 48,
-        "gpu_device_ids": "0,1,2,3",
+        "gpu_device_ids": "0,1",
         "gpu_task_split": "post-hash",  # post-hash | round-robin
         "gpu_result_queue_size": 512,
     },
