@@ -107,8 +107,10 @@
 
 | `CONFIG` 路径 | CLI 参数 | 说明 |
 |---|---|---|
-| `output.result_root` | `--output-root` | 匹配结果根目录。实际写入目录为：`<output-root>/<YYYYMMDD>/run_<timestamp>/...` |
-| `output.cache_root` | `--cache-root` | post 人脸缓存根目录。实际写入目录为：`<cache-root>/<YYYYMMDD>/run_<timestamp>/...` |
+| `output.result_root` | `--output-root` | 匹配结果根目录。实际写入目录为：`<output-root>/match_run_<timestamp>_part_xxxxxx.parquet`（同目录滚动文件）。 |
+| `output.cache_root` | `--cache-root` | post 人脸缓存根目录。实际写入目录为：`<cache-root>/post_bucket/<bucket>/cache_run_<timestamp>_part_xxxxxx.parquet`。 |
+| `output.annotated_image_root` | `--annotated-image-root` | 标注图输出根目录。启用 `--emit-annotated-images` 后直接写入该目录（扁平文件名，不保留原路径层级）。 |
+| `output.emit_annotated_images` | `--emit-annotated-images / --no-emit-annotated-images` | 是否输出带框标注图。 |
 | `output.reference_cache_root` | `--reference-cache-root` | 参考图 embedding 缓存目录（`--reference-cache` 开启时生效）。 |
 | `output.cache_input_root` | `--cache-input-root` | `match-from-cache` 读缓存用的目录。为空则默认读取当前 run 的 `cache_run_dir`。 |
 | `output.meta_json` | `--output-meta-json` | 运行元信息 JSON 输出路径。若传空/`none`，则落到 `result_run_dir/run_meta.json`。 |
@@ -128,14 +130,19 @@
 
 ### 3.4 `io`
 
-> 当前默认并发值已按“20+ 核、100G+ 内存”机器上调：
-> `prefetch_workers=48`、`prefetch_inflight=512`、`match_workers=48`、`gpu_result_queue_size=512`。
-> 如果你的机器核数/内存更小，可适当下调这些值。
+> 当前默认并发值按“每 GPU worker”粒度设置：
+> `prefetch_workers=6`、`prefetch_inflight=16`、`match_workers=48`、`gpu_result_queue_size=512`。
+> `prefetch_*` 是每个 cache worker 的值，总并发约为 `worker_count * prefetch_workers`。
 
 | `CONFIG` 路径 | CLI 参数 | 说明 |
 |---|---|---|
-| `io.prefetch_workers` | `--prefetch-workers` | cache 阶段读图预取线程数（`cv2.imread` 并发）。 |
-| `io.prefetch_inflight` | `--prefetch-inflight` | cache 阶段最多同时 in-flight 的读图任务数。 |
+| `io.prefetch_workers` | `--prefetch-workers` | cache 阶段每个 GPU worker 的读图预取线程数（本地读图或 URL 下载+解码）。 |
+| `io.prefetch_inflight` | `--prefetch-inflight` | cache 阶段每个 GPU worker 的有界 in-flight 预取窗口（背压控制）。 |
+| `io.cache_image_base_url` | `--cache-image-base-url` | 可选 URL 模板前缀；开启后 cache 读图按 `{base_url}/{post_id}/{image_name}.{ext}` 构建 URL。 |
+| `io.cache_image_extension` | `--cache-image-extension` | URL 模板模式下使用的图片扩展名（默认 `webp`，不带点）。 |
+| `io.cache_http_timeout` | `--cache-http-timeout` | URL 下载超时（秒）。 |
+| `io.cache_http_retries` | `--cache-http-retries` | URL 下载重试次数（网络失败/5xx/429）。 |
+| `io.cache_http_backoff` | `--cache-http-backoff` | URL 下载重试退避系数。 |
 | `io.match_workers` | `--match-workers` | match 阶段对同一 post 图片的多个 reference 并行计算的线程数（>1 才启线程池）。 |
 | `io.gpu_device_ids` | `--gpu-device-ids` | 候选 GPU id 列表（逗号分隔，如 `0,1,2,3`）。脚本会逐个 probe，初始化失败会跳过；都不可用则自动 CPU。 |
 | `io.gpu_task_split` | `--gpu-task-split` | 任务分片策略：`post-hash`（推荐：同一 post 尽量落同一 worker） / `round-robin`。 |
@@ -237,13 +244,18 @@ python batch_face_match.py ^
 python batch_face_match.py --run-mode cache-post-faces
 ```
 
-2) 再匹配（把 `--cache-input-root` 指到上一步 cache 目录）：
+2) 再匹配（默认会复用同一 `state_db` 记录的 cache 目录）：
 
 ```bash
-python batch_face_match.py ^
-  --run-mode match-from-cache ^
-  --cache-input-root output/post_face_cache/20260212/run_20260212_001759
+python batch_face_match.py --run-mode match-from-cache
 ```
+
+`match-from-cache` 机制说明：
+
+- 只读 cache parquet，不执行检测/embedding。
+- flat 布局下同一 `cache-root` 可积累多次运行文件；读取逻辑按“新文件优先 + 同图去重”。
+- `full` 模式内（先 cache 后 match）默认只读取本次 run 的 cache，避免历史缓存混入。
+- 若你显式传 `--cache-input-root` 指向某个历史 cache 目录，则会按该目录内容进行复用匹配。
 
 ---
 

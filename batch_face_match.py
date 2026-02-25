@@ -32,12 +32,36 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    Iterator,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
+from urllib.parse import quote, urlparse
 
 import cv2
 import numpy as np
 import onnxruntime as ort
 from numpy.linalg import norm
+
+try:
+    import requests
+    from requests.adapters import HTTPAdapter
+except Exception:
+    requests = None
+    HTTPAdapter = None
+
+try:
+    from urllib3.util import Retry
+except Exception:
+    Retry = None
 
 try:
     ort.preload_dlls(cuda=True, cudnn=True, directory="")
@@ -56,6 +80,7 @@ except Exception:
 
 if TYPE_CHECKING:
     import pyarrow as pa_types
+    import requests as requests_types
 
 
 # -----------------------------------------------------------------------------
@@ -113,8 +138,13 @@ CONFIG = {
         "max_open_cache_partitions": 16,
     },
     "io": {
-        "prefetch_workers": 48,
-        "prefetch_inflight": 512,
+        "prefetch_workers": 6,
+        "prefetch_inflight": 16,
+        "cache_image_base_url": None,
+        "cache_image_extension": "webp",
+        "cache_http_timeout": 20.0,
+        "cache_http_retries": 2,
+        "cache_http_backoff": 0.3,
         "match_workers": 48,
         "gpu_device_ids": "0,1,2,3",
         "gpu_task_split": "post-hash",  # post-hash | round-robin
@@ -148,6 +178,7 @@ CONFIG = {
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 RUN_MODES = {"full", "cache-post-faces", "match-from-cache"}
+MAX_ANNOTATED_BASE_NAME_LENGTH = 160
 
 
 # -----------------------------------------------------------------------------
@@ -279,6 +310,131 @@ def resolve_path(path_text: str, base_dir: Path) -> Path:
     if not path.is_absolute():
         path = (base_dir / path).resolve()
     return path
+
+
+def is_http_url(value: Optional[str]) -> bool:
+    if value is None:
+        return False
+    lower = value.strip().lower()
+    return lower.startswith("http://") or lower.startswith("https://")
+
+
+def task_image_stem(task: ImageTask) -> str:
+    for candidate in (task.image_id, task.image_path):
+        text = clean_optional_text(candidate)
+        if text is None:
+            continue
+        if is_http_url(text):
+            parsed = urlparse(text)
+            stem = Path(parsed.path).stem
+        else:
+            stem = Path(text).stem
+        if stem:
+            return stem
+    fallback = clean_optional_text(task.image_id) or clean_optional_text(task.image_path)
+    if fallback:
+        fallback_stem = Path(fallback).stem
+        if fallback_stem:
+            return fallback_stem
+    return stable_hash({"task_key": task.task_key})[:12]
+
+
+def build_cache_image_url(task: ImageTask, base_url: str, extension: str) -> str:
+    post_token = quote(task.post_id.strip("/"), safe="")
+    image_name = f"{task_image_stem(task)}.{extension}"
+    image_token = quote(image_name, safe="")
+    return f"{base_url.rstrip('/')}/{post_token}/{image_token}"
+
+
+def resolve_cache_image_source(
+    task: ImageTask,
+    base_dir: Path,
+    image_base_url: Optional[str],
+    image_extension: str,
+) -> str:
+    if image_base_url:
+        return build_cache_image_url(task, image_base_url, image_extension)
+    image_path = clean_optional_text(task.image_path) or task.image_path
+    if is_http_url(image_path):
+        return image_path
+    return str(resolve_path(image_path, base_dir))
+
+
+def derive_default_image_id(image_path: str) -> str:
+    if is_http_url(image_path):
+        parsed = urlparse(image_path)
+        name = Path(parsed.path).name
+    else:
+        name = Path(image_path).name
+    if name:
+        return name
+    return stable_hash({"image_path": image_path})[:12]
+
+
+def decode_image_bytes(content: bytes) -> Optional[np.ndarray]:
+    if not content:
+        return None
+    array = np.frombuffer(content, dtype=np.uint8)
+    if array.size == 0:
+        return None
+    return cv2.imdecode(array, cv2.IMREAD_COLOR)
+
+
+def create_http_session(
+    pool_size: int,
+    retries: int,
+    backoff_seconds: float,
+) -> "requests_types.Session":
+    if requests is None or HTTPAdapter is None:
+        raise RuntimeError("requests is required for HTTP image loading")
+    session = requests.Session()
+    adapter_kwargs: Dict[str, Any] = {
+        "pool_connections": max(1, int(pool_size)),
+        "pool_maxsize": max(1, int(pool_size)),
+    }
+
+    if Retry is not None:
+        retry_kwargs = {
+            "total": max(0, int(retries)),
+            "connect": max(0, int(retries)),
+            "read": max(0, int(retries)),
+            "status": max(0, int(retries)),
+            "backoff_factor": max(0.0, float(backoff_seconds)),
+            "status_forcelist": (429, 500, 502, 503, 504),
+            "raise_on_status": False,
+        }
+        try:
+            retry_policy = Retry(
+                allowed_methods=frozenset(["GET", "HEAD"]),
+                **retry_kwargs,
+            )
+        except TypeError:
+            retry_policy = Retry(
+                method_whitelist=frozenset(["GET", "HEAD"]),  # type: ignore[arg-type]
+                **retry_kwargs,
+            )
+        adapter_kwargs["max_retries"] = retry_policy
+    else:
+        adapter_kwargs["max_retries"] = max(0, int(retries))
+
+    adapter = HTTPAdapter(**adapter_kwargs)
+    session.mount("http://", adapter)
+    session.mount("https://", adapter)
+    session.headers.update({"User-Agent": "batch-face-match/1.0"})
+    return session
+
+
+def load_image_from_http(
+    url: str,
+    session: "requests_types.Session",
+    timeout_seconds: float,
+) -> np.ndarray:
+    response = session.get(url, timeout=max(0.1, float(timeout_seconds)))
+    response.raise_for_status()
+    image = decode_image_bytes(response.content)
+    if image is None:
+        raise RuntimeError(f"cv2.imdecode failed for URL: {url}")
+    return image
 
 
 def parse_det_sizes(value: str) -> List[Tuple[int, int]]:
@@ -715,7 +871,7 @@ def load_post_images_from_csv(
         if post_id not in target_post_ids:
             continue
         image_path = row["image_path"]
-        image_id = row.get("image_id") or Path(image_path).name
+        image_id = row.get("image_id") or derive_default_image_id(image_path)
         if not image_path:
             continue
         key = (image_id, image_path)
@@ -780,7 +936,7 @@ def load_post_images_from_manifest(
 
             image_id = clean_optional_text(str(image_id_raw) if image_id_raw is not None else None)
             if image_id is None:
-                image_id = Path(image_path).name
+                image_id = derive_default_image_id(image_path)
 
             key = (image_id, image_path)
             if key in dedupe[post_id]:
@@ -829,39 +985,68 @@ def build_image_tasks(
     post_images: Dict[str, List[Tuple[str, str]]],
 ) -> List[ImageTask]:
     tasks: List[ImageTask] = []
+    seen_task_keys: Dict[str, str] = {}
+    duplicate_examples: List[Tuple[str, str, str]] = []
+
     for post_id in sorted(post_to_refs.keys()):
         for image_id, image_path in post_images.get(post_id, []):
-            tasks.append(ImageTask(post_id=post_id, image_id=image_id, image_path=image_path))
+            task = ImageTask(post_id=post_id, image_id=image_id, image_path=image_path)
+            existing_path = seen_task_keys.get(task.task_key)
+            if existing_path is not None and existing_path != image_path:
+                if len(duplicate_examples) < 10:
+                    duplicate_examples.append((task.task_key, existing_path, image_path))
+                continue
+            seen_task_keys[task.task_key] = image_path
+            tasks.append(task)
+
+    if duplicate_examples:
+        sample = "; ".join(
+            f"{task_key} -> [{old_path}] vs [{new_path}]"
+            for task_key, old_path, new_path in duplicate_examples
+        )
+        raise ValueError(
+            "Duplicate post_id::image_id keys found with different image_path values. "
+            "Please ensure image_id is unique per post. "
+            f"Examples: {sample}"
+        )
+
     return tasks
 
 
 def iter_prefetched_images(
     tasks: Sequence[ImageTask],
-    base_dir: Path,
+    resolve_source: Callable[[ImageTask], str],
+    load_image: Callable[[str], Optional[np.ndarray]],
     workers: int,
     inflight: int,
-) -> Iterator[Tuple[ImageTask, Path, Optional[np.ndarray]]]:
+) -> Iterator[Tuple[ImageTask, str, Optional[np.ndarray], Optional[str]]]:
     if not tasks:
         return
 
     def submit_task(
         executor: ThreadPoolExecutor,
         task: ImageTask,
-    ) -> Tuple[ImageTask, Path, Future]:
-        resolved = resolve_path(task.image_path, base_dir)
-        future = executor.submit(cv2.imread, str(resolved))
-        return task, resolved, future
+    ) -> Tuple[ImageTask, str, Future]:
+        source = resolve_source(task)
+        future = executor.submit(load_image, source)
+        return task, source, future
 
     if workers <= 1 or inflight <= 1:
         for task in tasks:
-            resolved = resolve_path(task.image_path, base_dir)
-            yield task, resolved, cv2.imread(str(resolved))
+            source = resolve_source(task)
+            try:
+                image = load_image(source)
+                read_error = None
+            except Exception as exc:
+                image = None
+                read_error = str(exc)
+            yield task, source, image, read_error
         return
 
     task_iter = iter(tasks)
     max_inflight = max(1, inflight)
-    with ThreadPoolExecutor(max_workers=workers) as executor:
-        queue: deque = deque()
+    with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
+        queue: deque[Tuple[ImageTask, str, Future]] = deque()
 
         while len(queue) < max_inflight:
             try:
@@ -870,9 +1055,14 @@ def iter_prefetched_images(
                 break
 
         while queue:
-            task, resolved, future = queue.popleft()
-            image = future.result()
-            yield task, resolved, image
+            task, source, future = queue.popleft()
+            try:
+                image = future.result()
+                read_error = None
+            except Exception as exc:
+                image = None
+                read_error = str(exc)
+            yield task, source, image, read_error
             try:
                 queue.append(submit_task(executor, next(task_iter)))
             except StopIteration:
@@ -2545,6 +2735,14 @@ def sanitize_relative_output_path(path_text: str) -> Path:
     return Path(*parts)
 
 
+def flatten_safe_token(path_text: str) -> str:
+    normalized = sanitize_relative_output_path(path_text)
+    tokens = [part for part in normalized.parts if part]
+    if not tokens:
+        return "unknown"
+    return "__".join(tokens)
+
+
 def build_annotated_image_output_path(
     annotated_run_dir: Path,
     base_dir: Path,
@@ -2552,23 +2750,48 @@ def build_annotated_image_output_path(
     image_id: str,
     image_path: str,
 ) -> Path:
-    resolved = resolve_path(image_path, base_dir)
+    """构建标注图输出路径（扁平写入 annotated 根目录）。
 
-    relative_candidate: Optional[str] = None
-    try:
-        relative_candidate = str(resolved.relative_to(base_dir))
-    except Exception:
-        original = clean_optional_text(image_path)
-        if original and not Path(original).is_absolute():
-            relative_candidate = original
+    约束：
+    - 不再保留原始相对路径层级，所有图片直接写到 annotated_run_dir。
+    - 通过 post_id + image 名 + 稳定 hash 生成文件名，避免不同来源同名覆盖。
+    """
+    if is_http_url(image_path):
+        parsed = urlparse(image_path)
+        parsed_path = Path(parsed.path)
+        source_for_hash = image_path
+        suffix = parsed_path.suffix.lower()
+        image_token_source = parsed_path.stem or (
+            clean_optional_text(image_id) or Path(image_path).stem
+        )
+    else:
+        resolved = resolve_path(image_path, base_dir)
+        source_for_hash = str(resolved)
+        suffix = resolved.suffix.lower()
+        image_token_source = resolved.stem or (
+            clean_optional_text(image_id) or Path(image_path).stem
+        )
 
-    if not relative_candidate:
-        relative_candidate = f"{post_id}/{image_id}"
+    if suffix not in IMAGE_EXTS:
+        suffix = ".jpg"
 
-    relative_path = sanitize_relative_output_path(relative_candidate)
-    if relative_path.suffix.lower() not in IMAGE_EXTS:
-        relative_path = relative_path.with_suffix(".jpg")
-    return annotated_run_dir / relative_path
+    post_token = flatten_safe_token(post_id)
+    image_token = flatten_safe_token(image_token_source)
+
+    hash_key = stable_hash(
+        {
+            "post_id": post_id,
+            "image_id": image_id,
+            "image_path": source_for_hash,
+        }
+    )[:10]
+
+    base_name = f"{post_token}__{image_token}"
+    if len(base_name) > MAX_ANNOTATED_BASE_NAME_LENGTH:
+        base_name = base_name[:MAX_ANNOTATED_BASE_NAME_LENGTH]
+
+    file_name = f"{base_name}__{hash_key}{suffix}"
+    return annotated_run_dir / file_name
 
 
 def get_decision_draw_color(decision: str) -> Tuple[int, int, int]:
@@ -2622,10 +2845,30 @@ def write_annotated_match_image(
     face_rows: Sequence[dict],
     result_rows: Sequence[dict],
 ) -> Tuple[bool, Optional[str], Optional[str]]:
-    resolved = resolve_path(image_path, base_dir)
-    image = cv2.imread(str(resolved))
-    if image is None:
-        return False, None, f"cannot read image for annotation: {resolved}"
+    if is_http_url(image_path):
+        if requests is None:
+            return False, None, "requests is required for URL annotation image loading"
+        session: Optional["requests_types.Session"] = None
+        try:
+            session = create_http_session(pool_size=2, retries=1, backoff_seconds=0.1)
+            image = load_image_from_http(
+                image_path,
+                session=session,
+                timeout_seconds=20.0,
+            )
+        except Exception as exc:
+            return False, None, f"cannot read image for annotation: {image_path} ({exc})"
+        finally:
+            if session is not None:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+    else:
+        resolved = resolve_path(image_path, base_dir)
+        image = cv2.imread(str(resolved))
+        if image is None:
+            return False, None, f"cannot read image for annotation: {resolved}"
 
     best_rows_by_face: Dict[int, dict] = {}
     for row in result_rows:
@@ -2800,27 +3043,29 @@ def run_cache_stage(
     def process_cache_task_with_app(
         app: FaceAnalysis,
         task: ImageTask,
+        image_source: str,
+        image: Optional[np.ndarray],
+        image_read_error: Optional[str] = None,
     ) -> CacheTaskResult:
         post_bucket = stable_post_bucket(task.post_id, args.cache_bucket_count)
         partition_key = f"post_bucket/{post_bucket:04d}"
 
         try:
-            resolved_path = resolve_path(task.image_path, base_dir)
-            image = cv2.imread(str(resolved_path))
             if image is None:
                 status_value = "IMAGE_READ_ERROR"
+                error_message = image_read_error or f"cannot read image: {image_source}"
                 image_row = make_cache_image_row(
                     run_ctx=run_ctx,
                     args=args,
                     task=task,
                     post_bucket=post_bucket,
-                    resolved_path=str(resolved_path),
+                    resolved_path=image_source,
                     image_width=None,
                     image_height=None,
                     image_status=status_value,
                     det_face_count=0,
                     error_code=status_value,
-                    error_message=f"cannot read image: {resolved_path}",
+                    error_message=error_message,
                 )
                 return CacheTaskResult(
                     task_key=task.task_key,
@@ -2850,7 +3095,7 @@ def run_cache_stage(
                     args=args,
                     task=task,
                     post_bucket=post_bucket,
-                    resolved_path=str(resolved_path),
+                    resolved_path=image_source,
                     image_width=int(image.shape[1]),
                     image_height=int(image.shape[0]),
                     det_face_count=det_face_count,
@@ -2872,7 +3117,7 @@ def run_cache_stage(
                 args=args,
                 task=task,
                 post_bucket=post_bucket,
-                resolved_path=str(resolved_path),
+                resolved_path=image_source,
                 image_width=int(image.shape[1]),
                 image_height=int(image.shape[0]),
                 image_status=image_status,
@@ -2937,6 +3182,7 @@ def run_cache_stage(
                 result_queue.put(
                     {
                         "kind": "result",
+                        "device": device_label,
                         "result": CacheTaskResult(
                             task_key=task.task_key,
                             partition_key=partition_key,
@@ -2958,14 +3204,95 @@ def run_cache_stage(
             )
             return
 
-        print(f"[DEBUG] Worker {worker_id} ({device_label}): starting to process {len(shard_tasks)} tasks")
-        for task_idx, task in enumerate(shard_tasks, 1):
-            result = process_cache_task_with_app(app, task)
-            result_queue.put({"kind": "result", "result": result})
-            if task_idx % 100 == 0:
-                print(f"[DEBUG] Worker {worker_id} ({device_label}): processed {task_idx}/{len(shard_tasks)} tasks")
+        session_local = threading.local()
+        created_sessions: List["requests_types.Session"] = []
+        created_sessions_lock = threading.Lock()
 
-        print(f"[DEBUG] Worker {worker_id} ({device_label}): completed all {len(shard_tasks)} tasks")
+        def get_http_session() -> "requests_types.Session":
+            existing = getattr(session_local, "session", None)
+            if existing is not None:
+                return existing
+            session = create_http_session(
+                pool_size=max(1, int(args.prefetch_workers)),
+                retries=int(args.cache_http_retries),
+                backoff_seconds=float(args.cache_http_backoff),
+            )
+            with created_sessions_lock:
+                created_sessions.append(session)
+            session_local.session = session
+            return session
+
+        def resolve_source(task: ImageTask) -> str:
+            return resolve_cache_image_source(
+                task=task,
+                base_dir=base_dir,
+                image_base_url=args.cache_image_base_url,
+                image_extension=args.cache_image_extension,
+            )
+
+        def load_source(source: str) -> Optional[np.ndarray]:
+            if is_http_url(source):
+                return load_image_from_http(
+                    source,
+                    session=get_http_session(),
+                    timeout_seconds=float(args.cache_http_timeout),
+                )
+            return cv2.imread(source)
+
+        print(
+            f"[DEBUG] Worker {worker_id} ({device_label}): starting to process {len(shard_tasks)} tasks "
+            f"(prefetch_workers={args.prefetch_workers}, prefetch_inflight={args.prefetch_inflight})"
+        )
+
+        worker_error: Optional[str] = None
+        try:
+            image_iter = iter_prefetched_images(
+                tasks=shard_tasks,
+                resolve_source=resolve_source,
+                load_image=load_source,
+                workers=int(args.prefetch_workers),
+                inflight=int(args.prefetch_inflight),
+            )
+            for task_idx, (task, image_source, image, read_error) in enumerate(image_iter, 1):
+                result = process_cache_task_with_app(
+                    app=app,
+                    task=task,
+                    image_source=image_source,
+                    image=image,
+                    image_read_error=read_error,
+                )
+                result_queue.put(
+                    {
+                        "kind": "result",
+                        "device": device_label,
+                        "result": result,
+                    }
+                )
+                if task_idx % 100 == 0:
+                    print(
+                        f"[DEBUG] Worker {worker_id} ({device_label}): "
+                        f"processed {task_idx}/{len(shard_tasks)} tasks"
+                    )
+        except Exception as exc:
+            worker_error = str(exc)
+            print(
+                f"[ERROR] Worker {worker_id} ({device_label}): "
+                f"cache loop aborted: {worker_error}"
+            )
+        finally:
+            for session in created_sessions:
+                try:
+                    session.close()
+                except Exception:
+                    pass
+
+        if worker_error is None:
+            print(f"[DEBUG] Worker {worker_id} ({device_label}): completed all {len(shard_tasks)} tasks")
+        else:
+            print(
+                f"[warn] Worker {worker_id} ({device_label}) exited early; "
+                "unfinished running tasks will be recovered on resume"
+            )
         result_queue.put(
             {
                 "kind": "worker_done",
@@ -2980,7 +3307,7 @@ def run_cache_stage(
     cache_schema = get_cache_schema()
     cache_sink = PartitionedRollingParquetSink(
         base_dir=Path(run_ctx.cache_run_dir),
-        file_prefix=f"cache_{run_ctx.run_date}",
+        file_prefix=f"cache_{run_ctx.run_label}",
         schema=cache_schema,
         flush_rows=args.cache_flush_rows,
         max_rows_per_file=args.cache_max_rows_per_file,
@@ -3000,6 +3327,11 @@ def run_cache_stage(
         "rows_written": 0,
         "face_rows_written": 0,
         "image_status_counts": defaultdict(int),
+        "image_source_mode": "url-template" if args.cache_image_base_url else "path",
+        "image_base_url": args.cache_image_base_url,
+        "prefetch_workers_per_worker": int(args.prefetch_workers),
+        "prefetch_inflight_per_worker": int(args.prefetch_inflight),
+        "gpu_worker_processed_images": defaultdict(int),
     }
 
     start = time.time()
@@ -3041,6 +3373,7 @@ def run_cache_stage(
         stats["elapsed_seconds"] = elapsed
         stats["images_per_second"] = 0.0
         stats["image_status_counts"] = dict(stats["image_status_counts"])
+        stats["gpu_worker_processed_images"] = {}
         stats["task_state_counts"] = state.stage_counts(stage)
         stats["gpu_worker_assignments"] = {}
         return stats
@@ -3089,6 +3422,13 @@ def run_cache_stage(
         assignment_info[label] = len(shard)
 
     print(f"Cache stage device split ({args.gpu_task_split}): {assignment_info}")
+    if args.cache_image_base_url:
+        print(
+            "Cache image source: url-template "
+            f"({args.cache_image_base_url}/{{post_id}}/{{image_name}}.{args.cache_image_extension})"
+        )
+    else:
+        print("Cache image source: task image_path (local path or URL)")
     print(f"[DEBUG] Starting {len(assignments)} cache workers...")
     print(f"[DEBUG] Total claimable tasks: {len(claimable_tasks)}")
 
@@ -3130,6 +3470,9 @@ def run_cache_stage(
             result = message.get("result")
             if not isinstance(result, CacheTaskResult):
                 continue
+
+            worker_label = str(message.get("device") or "unknown")
+            stats["gpu_worker_processed_images"][worker_label] += 1
 
             stats["images_processed"] += 1
 
@@ -3180,6 +3523,7 @@ def run_cache_stage(
     stats["elapsed_seconds"] = elapsed
     stats["images_per_second"] = stats["images_processed"] / max(elapsed, 1e-6)
     stats["image_status_counts"] = dict(stats["image_status_counts"])
+    stats["gpu_worker_processed_images"] = dict(stats["gpu_worker_processed_images"])
     stats["gpu_worker_assignments"] = assignment_info
     stats["task_state_counts"] = state.stage_counts(stage)
     return stats
@@ -3194,13 +3538,23 @@ def read_cache_bucket_rows(
     cache_root: Path,
     bucket: int,
     target_posts: set,
+    file_prefix_filter: Optional[str] = None,
+    expected_run_id: Optional[str] = None,
 ) -> Dict[Tuple[str, str], dict]:
+    """读取单个 bucket 的 cache parquet，并按图片键去重。
+
+    说明：
+    - flat 目录下可能积累多次运行文件，按文件名倒序遍历（新文件优先）。
+    - 对同一 (post_id, post_image_id) 只保留第一条命中的 image/face 集合。
+    - 传入 file_prefix_filter/expected_run_id 可限制只读当前 run 的缓存，避免混读。
+    """
     result: Dict[Tuple[str, str], dict] = {}
     bucket_dir = cache_root / "post_bucket" / f"{bucket:04d}"
     if not bucket_dir.exists():
         return result
 
     columns = [
+        "run_id",
         "post_id",
         "post_image_id",
         "post_image_path",
@@ -3231,11 +3585,27 @@ def read_cache_bucket_rows(
         "error_message",
     ]
 
-    parquet_files = sorted(bucket_dir.rglob("*.parquet"), key=lambda path: path.as_posix())
+    # bucket 目录是扁平文件布局，直接 glob 当前目录即可。
+    # 按文件名倒序读取：文件名含 run 时间戳，顺序稳定且可复现。
+    parquet_files = sorted(
+        bucket_dir.glob("*.parquet"),
+        key=lambda path: path.as_posix(),
+        reverse=True,
+    )
+    if file_prefix_filter:
+        parquet_files = [
+            path
+            for path in parquet_files
+            if path.name.startswith(file_prefix_filter)
+        ]
+
     for parquet_file in parquet_files:
+        file_cache: Dict[Tuple[str, str], dict] = {}
         file_reader = pq.ParquetFile(str(parquet_file))
         for batch in file_reader.iter_batches(batch_size=4096, columns=columns):
             for row in batch.to_pylist():
+                if expected_run_id is not None and str(row.get("run_id") or "") != expected_run_id:
+                    continue
                 post_id = row.get("post_id")
                 if post_id not in target_posts:
                     continue
@@ -3243,7 +3613,7 @@ def read_cache_bucket_rows(
                 if not image_id:
                     continue
                 key = (post_id, image_id)
-                bucket_item = result.setdefault(
+                bucket_item = file_cache.setdefault(
                     key,
                     {
                         "event": None,
@@ -3255,6 +3625,10 @@ def read_cache_bucket_rows(
                     bucket_item["event"] = row
                 elif row_type == "face":
                     bucket_item["faces"].append(row)
+
+        for key, value in file_cache.items():
+            if key not in result:
+                result[key] = value
     return result
 
 
@@ -3270,14 +3644,22 @@ def run_match_stage(
     post_images: Dict[str, List[Tuple[str, str]]],
     cache_input_root: Path,
     annotated_output_dir: Optional[Path] = None,
+    cache_file_prefix_filter: Optional[str] = None,
+    cache_run_id_filter: Optional[str] = None,
 ) -> dict:
+    """离线匹配阶段：读取 cache parquet，与参考 embedding 进行比对。
+
+    参数说明（与 flat 输出相关）：
+    - cache_file_prefix_filter / cache_run_id_filter 用于限制读取范围，
+      在 full 模式下可只消费当前 run 的缓存，避免历史缓存混入。
+    """
     stage = "match"
     recovered = state.recover_stale_running(stage, args.stale_running_seconds)
 
     result_schema = get_result_schema()
     result_sink = RollingParquetSink(
         output_dir=Path(run_ctx.result_run_dir),
-        file_prefix=f"match_{run_ctx.run_date}",
+        file_prefix=f"match_{run_ctx.run_label}",
         schema=result_schema,
         flush_rows=args.flush_rows,
         max_rows_per_file=args.max_rows_per_file,
@@ -3379,6 +3761,8 @@ def run_match_stage(
                 cache_root=cache_input_root,
                 bucket=bucket,
                 target_posts=set(bucket_posts),
+                file_prefix_filter=cache_file_prefix_filter,
+                expected_run_id=cache_run_id_filter,
             )
             print(f"[DEBUG] Loaded {len(cache_map)} cache entries for bucket {bucket}")
 
@@ -3439,7 +3823,10 @@ def run_match_stage(
                     stats["images_processed"] += 1
                     key = (post_id, image_id)
                     cache_item = cache_map.get(key)
-                    resolved = str(resolve_path(raw_image_path, base_dir))
+                    if is_http_url(raw_image_path):
+                        resolved = raw_image_path
+                    else:
+                        resolved = str(resolve_path(raw_image_path, base_dir))
 
                     try:
                         if cache_item is None:
@@ -3695,6 +4082,8 @@ def compute_stage_keys(
         "min_face_area_ratio": args.min_face_area_ratio,
         "max_bbox_aspect": args.max_bbox_aspect,
         "cache_bucket_count": args.cache_bucket_count,
+        "cache_image_base_url": args.cache_image_base_url,
+        "cache_image_extension": args.cache_image_extension,
     }
     payload_match = {
         "input_key": input_key,
@@ -3749,8 +4138,8 @@ def init_or_resume_run_context(
         run_utc=now_utc_iso(),
         run_date=run_date,
         run_label=f"run_{run_stamp}",
-        result_run_dir=str(result_root / run_date / f"run_{run_stamp}"),
-        cache_run_dir=str(cache_root / run_date / f"run_{run_stamp}"),
+        result_run_dir=str(result_root),
+        cache_run_dir=str(cache_root),
     )
     state.set_meta("run_context", context.to_json())
     return context
@@ -3827,6 +4216,12 @@ def normalize_args(args: argparse.Namespace) -> None:
     args.reference_cache_root = (
         clean_optional_text(args.reference_cache_root) or "output/reference_embedding_cache"
     )
+    args.cache_image_base_url = clean_optional_text(args.cache_image_base_url)
+    if args.cache_image_base_url:
+        args.cache_image_base_url = args.cache_image_base_url.rstrip("/")
+    args.cache_image_extension = (
+        (clean_optional_text(args.cache_image_extension) or "webp").lower().lstrip(".")
+    )
 
     args.gpu_device_ids = clean_optional_text(args.gpu_device_ids) or "0"
     parsed_gpu_ids = parse_int_list(args.gpu_device_ids)
@@ -3902,6 +4297,27 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if args.prefetch_inflight <= 0:
         raise ValueError("prefetch-inflight must be > 0")
+
+    if not args.cache_image_extension:
+        raise ValueError("cache-image-extension must not be empty")
+
+    if "/" in args.cache_image_extension or "\\" in args.cache_image_extension:
+        raise ValueError("cache-image-extension must be a simple file extension")
+
+    if args.cache_image_base_url and not is_http_url(args.cache_image_base_url):
+        raise ValueError("cache-image-base-url must start with http:// or https://")
+
+    if args.cache_image_base_url and requests is None:
+        raise ValueError("requests is required when cache-image-base-url is set")
+
+    if args.cache_http_timeout <= 0:
+        raise ValueError("cache-http-timeout must be > 0")
+
+    if args.cache_http_retries < 0:
+        raise ValueError("cache-http-retries must be >= 0")
+
+    if args.cache_http_backoff < 0:
+        raise ValueError("cache-http-backoff must be >= 0")
 
     if args.match_workers <= 0:
         raise ValueError("match-workers must be > 0")
@@ -4026,8 +4442,39 @@ def parse_args() -> argparse.Namespace:
         default=cfg_output["max_open_cache_partitions"],
     )
 
-    parser.add_argument("--prefetch-workers", type=int, default=cfg_io["prefetch_workers"])
-    parser.add_argument("--prefetch-inflight", type=int, default=cfg_io["prefetch_inflight"])
+    parser.add_argument(
+        "--prefetch-workers",
+        type=int,
+        default=cfg_io["prefetch_workers"],
+        help="Cache image prefetch worker threads per GPU worker",
+    )
+    parser.add_argument(
+        "--prefetch-inflight",
+        type=int,
+        default=cfg_io["prefetch_inflight"],
+        help="Cache image prefetch inflight window per GPU worker",
+    )
+    parser.add_argument("--cache-image-base-url", default=cfg_io["cache_image_base_url"])
+    parser.add_argument(
+        "--cache-image-extension",
+        default=cfg_io["cache_image_extension"],
+        help="Image extension used by cache-image-base-url template (without dot)",
+    )
+    parser.add_argument(
+        "--cache-http-timeout",
+        type=float,
+        default=cfg_io["cache_http_timeout"],
+    )
+    parser.add_argument(
+        "--cache-http-retries",
+        type=int,
+        default=cfg_io["cache_http_retries"],
+    )
+    parser.add_argument(
+        "--cache-http-backoff",
+        type=float,
+        default=cfg_io["cache_http_backoff"],
+    )
     parser.add_argument("--match-workers", type=int, default=cfg_io["match_workers"])
     parser.add_argument("--gpu-device-ids", default=cfg_io["gpu_device_ids"])
     parser.add_argument(
@@ -4154,6 +4601,11 @@ def build_meta(
             "cache_bucket_count": args.cache_bucket_count,
             "prefetch_workers": args.prefetch_workers,
             "prefetch_inflight": args.prefetch_inflight,
+            "cache_image_base_url": args.cache_image_base_url,
+            "cache_image_extension": args.cache_image_extension,
+            "cache_http_timeout": args.cache_http_timeout,
+            "cache_http_retries": args.cache_http_retries,
+            "cache_http_backoff": args.cache_http_backoff,
             "match_workers": args.match_workers,
             "gpu_device_ids": args.gpu_device_ids_list,
             "gpu_task_split": args.gpu_task_split,
@@ -4267,7 +4719,7 @@ def main() -> None:
     annotated_run_dir: Optional[Path] = None
     if args.emit_annotated_images:
         annotated_root = resolve_path(args.annotated_image_root, base_dir)
-        annotated_run_dir = annotated_root / run_ctx.run_date / run_ctx.run_label
+        annotated_run_dir = annotated_root
         annotated_run_dir.mkdir(parents=True, exist_ok=True)
         if args.run_mode == "cache-post-faces":
             print(
@@ -4312,6 +4764,23 @@ def main() -> None:
     print(f"GPU devices: {args.gpu_device_ids_list}")
     print(f"GPU split strategy: {args.gpu_task_split}")
     print(f"Reference aggregation: {args.reference_agg}")
+    if args.cache_image_base_url:
+        print(
+            "Cache image URL template: "
+            f"{args.cache_image_base_url}/{{post_id}}/{{image_name}}.{args.cache_image_extension}"
+        )
+    else:
+        print("Cache image source: task image_path (local path or URL)")
+    print(
+        "Cache prefetch (per worker): "
+        f"workers={args.prefetch_workers} inflight={args.prefetch_inflight}"
+    )
+    if args.cache_image_base_url:
+        print(
+            "Cache HTTP settings: "
+            f"timeout={args.cache_http_timeout}s retries={args.cache_http_retries} "
+            f"backoff={args.cache_http_backoff}"
+        )
 
     pass_desc = [
         f"{p.name}@{p.input_size[0]}x{p.input_size[1]}:thr={p.det_thresh}:flip={p.flip}"
@@ -4468,6 +4937,17 @@ def main() -> None:
             else:
                 cache_input_root = Path(run_ctx.cache_run_dir)
 
+            cache_file_prefix_filter = None
+            cache_run_id_filter = None
+            # full 模式下本次先写 cache 再 match。为避免 flat 根目录下多 run 混读，
+            # 默认只读取当前 run 生成的 cache 文件。
+            if (
+                args.run_mode == "full"
+                and cache_input_root.resolve() == Path(run_ctx.cache_run_dir).resolve()
+            ):
+                cache_file_prefix_filter = f"cache_{run_ctx.run_label}"
+                cache_run_id_filter = run_ctx.run_id
+
             print(f"[DEBUG] Cache input root: {cache_input_root}")
             if not cache_input_root.exists():
                 raise FileNotFoundError(
@@ -4487,6 +4967,8 @@ def main() -> None:
                 post_images=post_images,
                 cache_input_root=cache_input_root,
                 annotated_output_dir=annotated_run_dir,
+                cache_file_prefix_filter=cache_file_prefix_filter,
+                cache_run_id_filter=cache_run_id_filter,
             )
             stats["match"] = match_stats
             print(

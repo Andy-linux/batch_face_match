@@ -101,7 +101,7 @@
 
 当前版本改为多文件滚动写入，输出根目录由 `--output-root` 指定。
 
-- 目录结构（安全符号，无 `=`）：`<output-root>/<YYYYMMDD>/<run_xxx>/match_YYYYMMDD_part_000001.parquet`
+- 目录结构（安全符号，无 `=`）：`<output-root>/match_run_<timestamp>_part_000001.parquet`
 - 运行中持续 flush 和切分，不会在任务末尾一次性大写入。
 
 核心字段包括：
@@ -128,9 +128,14 @@
 
 缓存阶段（`cache-post-faces`）会写独立 cache parquet：
 
-- 目录结构：`<cache-root>/<YYYYMMDD>/<run_xxx>/post_bucket/<bucket>/cache_YYYYMMDD_part_xxxxxx.parquet`
+- 目录结构：`<cache-root>/post_bucket/<bucket>/cache_run_<timestamp>_part_xxxxxx.parquet`
 - 每张 post 图至少 1 行 `row_type=image`，检测到人脸时额外写多行 `row_type=face`
 - `row_type=face` 行包含 embedding 和姿态字段，用于离线匹配
+
+标注图（`--emit-annotated-images`）当前为扁平输出：
+
+- 写入目录：`<annotated-image-root>/`
+- 文件名：`<post+image+hash>.jpg`（不保留原始目录层级，避免同名覆盖）
 
 ---
 
@@ -141,6 +146,12 @@
 1. `full`：先跑缓存阶段，再跑离线匹配阶段（默认）
 2. `cache-post-faces`：仅缓存 post 人脸检测/embedding
 3. `match-from-cache`：只读 cache 做离线匹配
+
+`match-from-cache` 在 flat cache 布局下的读取策略：
+
+- 按 parquet 文件名倒序读取（新文件优先）
+- 对同一 `(post_id, post_image_id)` 只取首个命中，避免多 run 叠加
+- 在 `full` 模式中，match 阶段默认只消费本次 run 的 cache 文件
 
 状态管理：
 
@@ -201,9 +212,7 @@ python batch_face_match.py \
 ### 6.4 只跑离线匹配阶段
 
 ```bash
-python batch_face_match.py \
-  --run-mode match-from-cache \
-  --cache-input-root output/post_face_cache/20260212/run_20260212_001759
+python batch_face_match.py --run-mode match-from-cache
 ```
 
 ### 6.5 兼容旧参数 `--output-parquet`
@@ -216,7 +225,7 @@ python batch_face_match.py \
 python batch_face_match.py --output-parquet output/match_results.parquet
 ```
 
-实际会写到：`output/match_results/<YYYYMMDD>/<run_xxx>/...`
+实际会写到：`output/match_results/...`
 
 ### 6.6 多 GPU 运行说明（单机多卡）
 
@@ -257,7 +266,7 @@ python batch_face_match.py --output-parquet output/match_results.parquet
 
 已落地：
 
-1. 多文件滚动写 parquet，输出按运行日期目录组织（安全符号路径）。
+1. 多文件滚动写 parquet，输出写到固定根目录（安全符号路径文件名）。
 2. 两阶段缓存：`cache-post-faces` + `match-from-cache`，支持 `full` 串联。
 3. 姿态字段（基于关键点）已加入输出，可用于二次过滤。
 4. 并行数据预取（`prefetch-workers`）+ 离线匹配并行（`match-workers`）。

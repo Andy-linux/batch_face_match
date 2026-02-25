@@ -207,3 +207,93 @@ M3-P0 当前落地项：
 2. 首次排查可先 `det_mode=fast`，跑通后再切 `recall`。
 3. `match-from-cache` 必须确认 `cache_input_root` 指向真实存在目录。
 4. 模式切换期间，若尚未完成 M1，可暂时分开 `state_db` 使用。
+
+---
+
+## 8. 吞吐链路专项复盘（新增）
+
+本节聚焦当前主问题：`cache-post-faces` 阶段的吞吐稳定性与扩展性。
+
+### 8.1 目标（Why）
+
+1. 面向大批量任务（例如 5M post images / 周）稳定跑完。
+2. 保证 `detect + embedding` GPU 链路持续吃满，减少“等图”空转。
+3. 去掉对 R2 FUSE 挂载的强依赖，改为直接 URL 拉取，提升可部署性与可控性。
+
+### 8.2 现状链路与问题（As-Is）
+
+当前 worker 的热路径是串行的：
+
+`cv2.imread(...) -> detect_faces_with_strategy(...) -> embedding 写行 -> 下一张`
+
+即使有多 GPU worker 线程，单 worker 内仍会出现：
+
+1. 读图与推理绑定在同一串行链路。
+2. 当单次读图抖动（网络/FUSE 延迟 spike）时，该 worker 的 GPU 推理会被直接阻塞。
+3. 延迟抖动会放大整体吞吐抖动，导致每卡利用率不稳定。
+
+### 8.3 目标链路（To-Be）
+
+将图片来源切换为 URL，采用“预下载 + 背压 + 推理解耦”模型：
+
+1. URL 规范：`https://data.example-media.test/{post_id}/{image_name}.webp`
+2. Producer（I/O）：按 task 预拉取 URL bytes，`cv2.imdecode` 到内存图像。
+3. Consumer（GPU）：只做 `detect + embedding`，不再阻塞等待网络。
+4. 背压：每 GPU worker 使用有界 inflight 队列，避免无限预取导致内存膨胀。
+
+### 8.4 关键改善点（What/Where）
+
+围绕 `cv2.imread + 检测 + embedding` 的改造点：
+
+1. **读图与推理解耦**：将读取（含 URL 下载与解码）从 `process_cache_task_with_app` 主推理链路剥离。
+2. **按 GPU worker 独立预取**：每卡独立 I/O 池与 inflight 队列，避免跨卡抢占与抖动扩散。
+3. **预下载背压**：队列满时阻塞 Producer，限制峰值内存与连接并发。
+4. **可回退**：保留本地路径读取作为 fallback，不阻断既有流程。
+
+### 8.5 风险、副作用与控制
+
+1. **内存压力**：inflight 张图驻留内存（约 `image_bytes_decoded * inflight * gpu_workers`）。
+   - 控制：默认小窗口（如每 worker `8~16`），并提供 CLI 可调。
+2. **CPU 解码压力**：`imdecode` 并发增大时 CPU 占用上升。
+   - 控制：限制每 worker prefetch threads（建议 `4~6` 起步）。
+3. **网络抖动/限流**：URL 拉取可能出现 timeout/429/5xx。
+   - 控制：短重试（指数退避）、超时上限、错误码落盘（`IMAGE_READ_ERROR`）。
+4. **顺序与一致性**：异步后必须保证 task 与结果一一对应。
+   - 控制：队列元素携带原 task，消费后按 task_key 产出结果。
+
+### 8.6 参数建议（第一版）
+
+按“每 GPU worker”维度配置，不建议直接沿用全局大并发：
+
+1. `cache_prefetch_workers = 4~6`
+2. `cache_prefetch_inflight = 8~16`
+3. `http_timeout = 10~30s`
+4. `http_retries = 2~3`（仅网络类失败）
+
+说明：你的前提是“网络不是瓶颈”，因此优先追求稳定而非盲目拉高并发。
+
+### 8.7 实施手段（How）
+
+1. 新增 URL 加载器：`requests.Session + HTTPAdapter(pool)` 下载 bytes，`cv2.imdecode` 返回 BGR。
+2. 将预取迭代器通用化（任务 -> 图像），在 cache worker 中接入已有 `iter_prefetched_images`。
+3. `process_cache_task_with_app` 改为“只做推理与组装行”，读图逻辑外提。
+4. 在 meta 中新增可观测项：下载耗时分位、解码耗时、GPU 推理耗时、队列深度、每卡吞吐。
+
+### 8.8 验收标准（Done）
+
+1. 小样本压测下，吞吐较当前基线提升或至少抖动明显下降。
+2. GPU 利用率更平稳，长尾等待时间下降。
+3. 无显著 OOM、无持续网络错误风暴，错误有可追踪状态码。
+4. URL 模式与本地路径模式均可运行（可灰度切换）。
+
+### 8.9 当前实现状态（2026-02-25）
+
+已完成（代码已落地）：
+
+1. cache 阶段接入 URL 读图能力：支持 `--cache-image-base-url` + `post_id/image_name.ext` 模板拼接。
+2. `iter_prefetched_images` 改为通用预取器：读取函数可插拔，支持本地路径与 HTTP URL。
+3. 读图与推理解耦：`process_cache_task_with_app` 改为只处理检测/embedding 与结果组装。
+4. 每 GPU worker 独立预取与背压：`prefetch_workers/prefetch_inflight` 作为“每 worker”维度配置。
+5. URL 读取容错：HTTP 超时、重试、退避参数化（`cache_http_timeout/retries/backoff`）。
+6. 断点续跑一致性：cache stage key 纳入 URL 源配置，切换来源时自动触发该 stage 重置。
+7. 可观测性增强：cache 统计新增 `gpu_worker_processed_images` 与 image source mode 字段。
