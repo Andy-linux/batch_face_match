@@ -1,17 +1,17 @@
-﻿"""
-Batch face matching pipeline for reference-post workloads.
+"""
+面向 reference-post 任务的批量人脸匹配流水线。
 
-Highlights:
-- Multi-person and multi-reference support (one person can have 1..N refs)
-- Two-stage processing for large runs:
-  1) cache-post-faces: detect + embedding cache for post images
-  2) match-from-cache: offline match refs to cached post faces
-- full mode runs stage 1 then stage 2 in one command
-- Partitioned multi-file parquet outputs with rolling writes
-- Resume/idempotency-oriented task state via SQLite (WAL)
-- Pose estimation proxy fields from existing face keypoints (no extra model)
+功能要点：
+- 支持多人和多参考图（一个人可对应 1..N 张参考图）
+- 面向大规模任务的两阶段处理：
+  1) cache-post-faces：对 post 图片做检测并缓存 embedding
+  2) match-from-cache：离线将参考图与缓存的人脸进行匹配
+- full 模式可在一条命令中依次执行上述两个阶段
+- 支持分片多文件 Parquet 输出与滚动写入
+- 基于 SQLite（WAL）的断点续跑与幂等任务状态管理
+- 基于现有关键点字段输出姿态代理特征（无需额外模型）
 
-This script is designed for large-scale jobs and avoids end-of-run giant writes.
+脚本面向大规模任务设计，避免在任务结束时一次性进行巨量写入。
 """
 
 from __future__ import annotations
@@ -82,109 +82,185 @@ if TYPE_CHECKING:
     import pyarrow as pa_types
     import requests as requests_types
 
-
 # -----------------------------------------------------------------------------
-# Config Zone
+# 配置区
 # -----------------------------------------------------------------------------
 
 CONFIG = {
     "inputs": {
-        # Reference source strategy:
-        # 1) Preferred large-scale mode: set references_manifest_parquet
-        # 2) Fallback mixed mode: use references_root / references_csv / reference_image
-        "references_manifest_parquet": "input/ref_images_manifest.parquet",
+        # 参考图输入优先级（从高到低）：
+        # 1) references_manifest_parquet（大规模推荐，启动更快，内存更稳）
+        # 2) references_csv +/or references_root +/or reference_image（兜底）
+        # 注意：当 references_manifest_parquet 非空时，其他参考图输入会被忽略。
+        # 参考图 manifest 列要求：reference_id/person_id + reference_image_path/image_path
+        "references_manifest_parquet": "input/ref_images_avatar_manifest.parquet",
+        # 参考图 CSV（可选）：每行一张参考图路径与其 reference_id/person_id
         "references_csv": None,
+        # 参考图目录根路径（可选）：默认按 <references_root>/<reference_id>/* 扫描
         "references_root": "input/ref",
+        # 单图调试入口（可选）：仅用于快速测试，不建议大规模任务使用
         "reference_image": "input/test_post",
+        # reference_image 对应的人物 ID（未设置时默认取 reference_image 文件名 stem）
         "reference_id": None,
-        "pairs_csv": "input/pairs_test.csv",
-        # Post source strategy:
-        # 1) Preferred large-scale mode: set post_images_manifest_parquet
-        # 2) Fallback mode: use post_images_csv or posts_root
-        "post_images_manifest_parquet": "input/test_post_images_manifest.parquet",
+        # 必填：配对池或运行任务集，需包含 post_id + (reference_id/person_id)
+        "pairs_csv": "input/pairs_runtime.csv",
+        # post 图输入优先级（从高到低）：
+        # 1) post_images_manifest_parquet（大规模推荐）
+        # 2) post_images_csv
+        # 3) posts_root
+        # 注意：当 post_images_manifest_parquet 非空时，post_images_csv/posts_root 会被忽略。
+        "post_images_manifest_parquet": "input/post_images_all_manifest.parquet",
+        # post 图 CSV（可选）：列要求 post_id + image_path（可带 post_image_id）
         "post_images_csv": None,
+        # post 图目录根路径（可选）：默认按 <posts_root>/<post_id>/* 扫描
         "posts_root": "input/test_post",
+        # 相对路径解析基准目录（输入/输出路径为相对路径时以此为基准）
         "path_base": ".",
     },
     "pipeline": {
-        "run_mode": "full",  # full | cache-post-faces | match-from-cache
+        # 运行模式：
+        # - full：先 cache-post-faces，再 match-from-cache
+        # - cache-post-faces：只做 post 检测与缓存
+        # - match-from-cache：只读取缓存做匹配
+        "run_mode": "full",
+        # 是否启用断点续跑（依赖 state_db）
         "resume": True,
+        # resume=True 时是否强校验 stage key；True 更严格，False 更宽松
         "strict_stage_key": False,
-        "reference_scope": "active-posts",  # active-posts | all-pairs
+        # 参考图参与范围：
+        # - active-posts：只处理当前有 post 图任务的关联参考图（推荐）
+        # - all-pairs：处理 pairs 中全部关联参考图
+        "reference_scope": "active-posts",
+        # 从 pairs.csv 载入 post_id 的上限；0 表示不限制（用于小流量试跑）
+        "max_posts": 1000,
+        # pairs 中 reference_id 不在 references 输入里的处理策略：skip | error
+        "missing_ref_policy": "skip",
+        # pairs 中 post_id 没有可用 post 图的处理策略：skip | emit | error
+        "missing_post_policy": "skip",
+        # 是否启用参考图 embedding 缓存（推荐开启）
         "reference_cache_enabled": True,
+        # 运行状态数据库（用于 resume、任务状态与阶段状态）
         "state_db": "output/runtime_state.sqlite3",
+        # 单任务最大重试次数
         "max_retries": 3,
-        "stale_running_seconds": 900,
+        # 任务占位超时时间（秒）；超过后可被重新抢占处理
+        "stale_running_seconds": 600,
+        # 每处理多少图片打印一次进度
         "log_every_images": 1000,
     },
     "output": {
+        # 匹配结果输出根目录（结果 parquet 分片写入该目录）
         "result_root": "output/match_results",
+        # cache-post-faces 阶段输出根目录
         "cache_root": "output/post_face_cache",
+        # 标注图输出根目录
         "annotated_image_root": "output/match_annotated_images",
+        # 是否输出标注图（仅匹配阶段有效）
         "emit_annotated_images": True,
+        # 参考图 embedding 缓存目录
         "reference_cache_root": "output/reference_embedding_cache",
+        # match-from-cache 输入目录；为空时默认读取当前 run 的 cache 目录
         "cache_input_root": None,
+        # 运行元信息输出路径（包含配置快照、统计和路径）
         "meta_json": "output/match_run_meta.json",
+        # parquet 压缩算法
         "compression": "zstd",
+        # 结果写入缓冲区触发落盘行数
         "flush_rows": 5000,
+        # 单结果分片最大行数
         "max_rows_per_file": 300000,
+        # 单结果分片最大体积（MB）
         "max_file_mb": 256,
+        # 结果 parquet row group 大小
         "row_group_size": 16000,
+        # cache 分片写入缓冲区触发落盘行数
         "cache_flush_rows": 2000,
+        # 单 cache 分片最大行数
         "cache_max_rows_per_file": 80000,
+        # 单 cache 分片最大体积（MB）
         "cache_max_file_mb": 256,
+        # cache parquet row group 大小
         "cache_row_group_size": 4000,
+        # cache 分桶数量（按 post_id 稳定哈希）
         "cache_bucket_count": 256,
+        # 同时打开的 cache 分区 writer 上限（控制 FD 与内存）
         "max_open_cache_partitions": 16,
     },
     "io": {
-        "prefetch_workers": 6,
-        "prefetch_inflight": 16,
-        "cache_image_base_url": None,
+        # 每个 GPU worker 的预取线程数
+        "prefetch_workers": 32,
+        # 每个 GPU worker 的预取并发窗口
+        "prefetch_inflight": 64,
+        # 远端取图 URL 基地址；为空时按 task.image_path 原值读取
+        "cache_image_base_url": "https://data.example-media.test",
+        # URL 模式下拼接的图片扩展名（不带点）
         "cache_image_extension": "webp",
-        "cache_http_timeout": 20.0,
+        # HTTP 取图超时（秒）
+        "cache_http_timeout": 10.0,
+        # HTTP 重试次数
         "cache_http_retries": 2,
+        # HTTP 退避系数
         "cache_http_backoff": 0.3,
+        # 匹配阶段 CPU 侧 worker 数（用于消费 cache 行）
         "match_workers": 48,
+        # GPU 设备列表，逗号分隔
         "gpu_device_ids": "0,1",
-        "gpu_task_split": "post-hash",  # post-hash | round-robin
+        # GPU 任务分发策略：post-hash（同 post 稳定落同卡）| round-robin
+        "gpu_task_split": "post-hash",
+        # GPU 结果回传队列上限
         "gpu_result_queue_size": 512,
     },
     "model": {
+        # InsightFace 模型包名
         "model_pack": "buffalo_l",
+        # 模型缓存根目录
         "model_root": ".cache/insightface",
+        # 多尺度检测输入尺寸（逗号分隔）
         "det_sizes": "640x640,960x960",
-        "det_mode": "recall",  # fast | recall
+        # 检测模式：fast（优先速度）| recall（优先召回）
+        "det_mode": "recall",
+        # 主检测阈值
         "det_thresh": 0.35,
+        # 回退检测阈值（通常低于 det_thresh）
         "det_thresh_fallback": 0.20,
+        # 是否启用左右翻转补检
         "enable_flip_pass": False,
+        # 每张图最多保留多少人脸；0 表示不限制
         "max_faces_per_image": 0,
+        # 检测结果去重 IoU 阈值
         "dedupe_iou": 0.55,
+        # 最小人脸面积占比过滤阈值
         "min_face_area_ratio": 0.0004,
+        # 最大宽高比过滤阈值（同时约束过扁/过长框）
         "max_bbox_aspect": 3.5,
+        # 参考图低阈值补检阈值
         "reference_det_thresh": 0.10,
+        # 小图补边比例（逗号分隔）
         "reference_pad_ratios": "0.5,1.0",
+        # 参考图短边阈值：短边不超过该值时触发补边补检
         "reference_small_side_threshold": 384,
-        "reference_agg": "max",  # max | mean
+        # 多参考图聚合方式：max | mean
+        "reference_agg": "max",
     },
     "decision": {
-        "match_threshold": 0.20,
-        "suspect_threshold": 0.15,
+        # MATCH 判定阈值
+        "match_threshold": 0.15,
+        # MAYBE 判定阈值（低于 match_threshold，高于该值则为 MAYBE）
+        "suspect_threshold": 0.10,
+        # 是否输出图片内所有脸的比对结果（False 时仅输出最佳脸）
         "emit_all_faces": False,
+        # 当 post 无图时是否按每个 reference 输出 POST_NO_IMAGES 行
         "emit_post_no_images_rows": True,
     },
 }
-
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 RUN_MODES = {"full", "cache-post-faces", "match-from-cache"}
 MAX_ANNOTATED_BASE_NAME_LENGTH = 160
 
-
 # -----------------------------------------------------------------------------
-# Data Models
+# 数据模型
 # -----------------------------------------------------------------------------
-
 
 @dataclass(frozen=True)
 class DetectPass:
@@ -192,7 +268,6 @@ class DetectPass:
     input_size: Tuple[int, int]
     det_thresh: float
     flip: bool = False
-
 
 @dataclass(frozen=True)
 class ImageTask:
@@ -204,7 +279,6 @@ class ImageTask:
     def task_key(self) -> str:
         return f"{self.post_id}::{self.image_id}"
 
-
 @dataclass
 class CacheTaskResult:
     task_key: str
@@ -215,7 +289,6 @@ class CacheTaskResult:
     success: bool
     error_code: Optional[str] = None
     error_message: Optional[str] = None
-
 
 @dataclass
 class ReferenceInfo:
@@ -248,7 +321,6 @@ class ReferenceInfo:
         if not self.valid_det_scores:
             return None
         return float(max(self.valid_det_scores))
-
 
 @dataclass
 class RunContext:
@@ -284,15 +356,12 @@ class RunContext:
             cache_run_dir=payload["cache_run_dir"],
         )
 
-
 # -----------------------------------------------------------------------------
-# Utility
+# 工具函数
 # -----------------------------------------------------------------------------
-
 
 def now_utc_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
-
 
 def clean_optional_text(value: Optional[str]) -> Optional[str]:
     if value is None:
@@ -304,20 +373,17 @@ def clean_optional_text(value: Optional[str]) -> Optional[str]:
         return None
     return text
 
-
 def resolve_path(path_text: str, base_dir: Path) -> Path:
     path = Path(path_text)
     if not path.is_absolute():
         path = (base_dir / path).resolve()
     return path
 
-
 def is_http_url(value: Optional[str]) -> bool:
     if value is None:
         return False
     lower = value.strip().lower()
     return lower.startswith("http://") or lower.startswith("https://")
-
 
 def task_image_stem(task: ImageTask) -> str:
     for candidate in (task.image_id, task.image_path):
@@ -338,13 +404,11 @@ def task_image_stem(task: ImageTask) -> str:
             return fallback_stem
     return stable_hash({"task_key": task.task_key})[:12]
 
-
 def build_cache_image_url(task: ImageTask, base_url: str, extension: str) -> str:
     post_token = quote(task.post_id.strip("/"), safe="")
     image_name = f"{task_image_stem(task)}.{extension}"
     image_token = quote(image_name, safe="")
     return f"{base_url.rstrip('/')}/{post_token}/{image_token}"
-
 
 def resolve_cache_image_source(
     task: ImageTask,
@@ -359,7 +423,6 @@ def resolve_cache_image_source(
         return image_path
     return str(resolve_path(image_path, base_dir))
 
-
 def derive_default_image_id(image_path: str) -> str:
     if is_http_url(image_path):
         parsed = urlparse(image_path)
@@ -370,7 +433,6 @@ def derive_default_image_id(image_path: str) -> str:
         return name
     return stable_hash({"image_path": image_path})[:12]
 
-
 def decode_image_bytes(content: bytes) -> Optional[np.ndarray]:
     if not content:
         return None
@@ -378,7 +440,6 @@ def decode_image_bytes(content: bytes) -> Optional[np.ndarray]:
     if array.size == 0:
         return None
     return cv2.imdecode(array, cv2.IMREAD_COLOR)
-
 
 def create_http_session(
     pool_size: int,
@@ -423,7 +484,6 @@ def create_http_session(
     session.headers.update({"User-Agent": "batch-face-match/1.0"})
     return session
 
-
 def load_image_from_http(
     url: str,
     session: "requests_types.Session",
@@ -435,7 +495,6 @@ def load_image_from_http(
     if image is None:
         raise RuntimeError(f"cv2.imdecode failed for URL: {url}")
     return image
-
 
 def parse_det_sizes(value: str) -> List[Tuple[int, int]]:
     sizes: List[Tuple[int, int]] = []
@@ -455,7 +514,6 @@ def parse_det_sizes(value: str) -> List[Tuple[int, int]]:
         raise ValueError("det-sizes is empty")
     return sizes
 
-
 def parse_float_list(value: str) -> List[float]:
     values: List[float] = []
     for token in value.split(","):
@@ -468,7 +526,6 @@ def parse_float_list(value: str) -> List[float]:
         values.append(number)
     return values
 
-
 def parse_int_list(value: str) -> List[int]:
     values: List[int] = []
     for token in value.split(","):
@@ -479,11 +536,9 @@ def parse_int_list(value: str) -> List[int]:
         values.append(number)
     return values
 
-
 def stable_hash(payload: dict) -> str:
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
-
 
 def build_reference_profile_signature(
     args: argparse.Namespace,
@@ -504,7 +559,6 @@ def build_reference_profile_signature(
         "max_faces_per_image": args.max_faces_per_image,
     }
     return stable_hash(payload)
-
 
 class ReferenceEmbeddingCache:
     def __init__(
@@ -620,12 +674,10 @@ class ReferenceEmbeddingCache:
             except Exception:
                 pass
 
-
 def stable_post_bucket(post_id: str, bucket_count: int) -> int:
     if bucket_count <= 1:
         return 0
     return zlib.crc32(post_id.encode("utf-8")) % bucket_count
-
 
 def load_csv_rows(path: str, required_columns: Sequence[str]) -> Iterable[dict]:
     with open(path, "r", encoding="utf-8-sig", newline="") as fp:
@@ -642,7 +694,6 @@ def load_csv_rows(path: str, required_columns: Sequence[str]) -> Iterable[dict]:
             }
             yield cleaned
 
-
 def add_reference_path(
     references: Dict[str, List[str]], reference_id: str, reference_path: str
 ) -> None:
@@ -653,7 +704,6 @@ def add_reference_path(
     bucket = references.setdefault(ref_id, [])
     if ref_path not in bucket:
         bucket.append(ref_path)
-
 
 def load_references_from_root(
     references_root: str, base_dir: Path
@@ -684,7 +734,6 @@ def load_references_from_root(
             print(f"[DEBUG] Processed {idx}/{len(person_dirs)} person directories")
     print(f"[DEBUG] Loaded {len(references)} references from root")
     return references
-
 
 def load_references_from_manifest(
     manifest_parquet: str,
@@ -747,7 +796,6 @@ def load_references_from_manifest(
         f"({row_count} raw rows): {path}"
     )
     return ordered
-
 
 def load_references(args: argparse.Namespace, base_dir: Path) -> Dict[str, List[str]]:
     print(f"[DEBUG] Starting reference loading...")
@@ -816,7 +864,6 @@ def load_references(args: argparse.Namespace, base_dir: Path) -> Dict[str, List[
         references[reference_id] = sorted(references[reference_id], key=lambda x: x.lower())
     return references
 
-
 def load_pairs(pairs_csv: str) -> Tuple[Dict[str, List[str]], int, int]:
     print(f"[DEBUG] Loading pairs from: {pairs_csv}")
     post_to_refs: Dict[str, set] = defaultdict(set)
@@ -860,7 +907,6 @@ def load_pairs(pairs_csv: str) -> Tuple[Dict[str, List[str]], int, int]:
     print(f"[DEBUG] Pairs loaded: {len(seen)} unique pairs, {duplicate_count} duplicates, {len(ordered)} posts")
     return ordered, len(seen), duplicate_count
 
-
 def load_post_images_from_csv(
     csv_path: str, target_post_ids: set
 ) -> Dict[str, List[Tuple[str, str]]]:
@@ -882,7 +928,6 @@ def load_post_images_from_csv(
     for post_id in post_images:
         post_images[post_id].sort(key=lambda x: x[0])
     return post_images
-
 
 def load_post_images_from_manifest(
     manifest_parquet: str,
@@ -953,7 +998,6 @@ def load_post_images_from_manifest(
     )
     return post_images
 
-
 def load_post_images_from_root(
     posts_root: str, target_post_ids: set
 ) -> Dict[str, List[Tuple[str, str]]]:
@@ -978,7 +1022,6 @@ def load_post_images_from_root(
     for post_id in post_images:
         post_images[post_id].sort(key=lambda x: x[0])
     return post_images
-
 
 def build_image_tasks(
     post_to_refs: Dict[str, List[str]],
@@ -1011,7 +1054,6 @@ def build_image_tasks(
         )
 
     return tasks
-
 
 def iter_prefetched_images(
     tasks: Sequence[ImageTask],
@@ -1068,11 +1110,9 @@ def iter_prefetched_images(
             except StopIteration:
                 pass
 
-
 # -----------------------------------------------------------------------------
-# Detection / Embedding
+# 检测与特征提取
 # -----------------------------------------------------------------------------
-
 
 def bbox_iou(b1: np.ndarray, b2: np.ndarray) -> float:
     x1 = max(float(b1[0]), float(b2[0]))
@@ -1089,7 +1129,6 @@ def bbox_iou(b1: np.ndarray, b2: np.ndarray) -> float:
         return 0.0
     return inter / denom
 
-
 def normalize_bbox(
     bbox: np.ndarray, width: int, height: int
 ) -> Tuple[float, float, float, float]:
@@ -1099,7 +1138,6 @@ def normalize_bbox(
     y2 = float(np.clip(bbox[3] / max(height, 1), 0.0, 1.0))
     return x1, y1, x2, y2
 
-
 def decision_from_similarity(
     similarity: float, match_threshold: float, suspect_threshold: float
 ) -> str:
@@ -1108,7 +1146,6 @@ def decision_from_similarity(
     if similarity >= suspect_threshold:
         return "MAYBE"
     return "NO_MATCH"
-
 
 def build_detect_passes(
     det_sizes: Sequence[Tuple[int, int]],
@@ -1136,7 +1173,6 @@ def build_detect_passes(
         passes.extend(extra)
 
     return passes
-
 
 def detect_faces_in_pass(
     app: FaceAnalysis,
@@ -1186,7 +1222,6 @@ def detect_faces_in_pass(
         faces.append(face)
     return faces
 
-
 def dedupe_faces_by_iou(faces: Sequence[Face], iou_threshold: float) -> List[Face]:
     ordered = sorted(
         faces, key=lambda f: float(getattr(f, "det_score", 0.0) or 0.0), reverse=True
@@ -1208,7 +1243,6 @@ def dedupe_faces_by_iou(faces: Sequence[Face], iou_threshold: float) -> List[Fac
             continue
         kept.append(face)
     return kept
-
 
 def filter_faces_by_geometry(
     faces: Sequence[Face],
@@ -1237,14 +1271,12 @@ def filter_faces_by_geometry(
         valid.append(face)
     return valid
 
-
 def attach_embeddings(app: FaceAnalysis, image_bgr: np.ndarray, faces: Sequence[Face]) -> None:
     for face in faces:
         for task_name, model in app.models.items():
             if task_name == "detection":
                 continue
             model.get(image_bgr, face)
-
 
 def detect_faces_with_strategy(
     app: FaceAnalysis,
@@ -1286,7 +1318,6 @@ def detect_faces_with_strategy(
 
     attach_embeddings(app, image_bgr, filtered)
     return filtered
-
 
 def detect_reference_faces_with_fallback(
     app: FaceAnalysis,
@@ -1378,7 +1409,6 @@ def detect_reference_faces_with_fallback(
             return faces
     return []
 
-
 def init_model(
     model_pack: str,
     model_root: str,
@@ -1418,7 +1448,6 @@ def init_model(
     app.prepare(ctx_id=ctx_id, det_size=first_det_size, det_thresh=det_thresh)
     return app
 
-
 def get_active_providers(app: FaceAnalysis) -> List[str]:
     try:
         session = app.det_model.session
@@ -1426,7 +1455,6 @@ def get_active_providers(app: FaceAnalysis) -> List[str]:
         return [str(item) for item in providers]
     except Exception:
         return []
-
 
 def compute_pose_features(
     keypoints: Optional[np.ndarray],
@@ -1465,11 +1493,9 @@ def compute_pose_features(
         pose_bucket = "PROFILE"
     return roll_deg, yaw_proxy, pitch_proxy, pose_bucket
 
-
 # -----------------------------------------------------------------------------
-# Parquet Schemas / Sinks
+# Parquet Schema 与写入器
 # -----------------------------------------------------------------------------
-
 
 def get_result_schema() -> pa_types.Schema:
     if pa is None:
@@ -1527,7 +1553,6 @@ def get_result_schema() -> pa_types.Schema:
         ]
     )
 
-
 def get_cache_schema() -> pa_types.Schema:
     if pa is None:
         raise RuntimeError("pyarrow not installed. Please run: pip install pyarrow")
@@ -1569,7 +1594,6 @@ def get_cache_schema() -> pa_types.Schema:
             pa.field("error_message", pa.string()),
         ]
     )
-
 
 class RollingParquetSink:
     def __init__(
@@ -1695,7 +1719,6 @@ class RollingParquetSink:
         self._finalize_writer()
         self._write_manifest()
 
-
 class PartitionedRollingParquetSink:
     def __init__(
         self,
@@ -1756,11 +1779,9 @@ class PartitionedRollingParquetSink:
             sink.close()
         self._sinks.clear()
 
-
 # -----------------------------------------------------------------------------
-# SQLite State
+# SQLite 状态管理
 # -----------------------------------------------------------------------------
-
 
 class SQLiteStateStore:
     def __init__(self, db_path: Path) -> None:
@@ -1931,11 +1952,9 @@ class SQLiteStateStore:
     def close(self) -> None:
         self.conn.close()
 
-
 # -----------------------------------------------------------------------------
-# Reference Embedding Prep
+# 参考图特征准备
 # -----------------------------------------------------------------------------
-
 
 def load_reference_embeddings(
     app: FaceAnalysis,
@@ -1967,7 +1986,6 @@ def load_reference_embeddings(
     error_count = total_refs - ok_count
     print(f"[DEBUG] Reference loading complete: {ok_count}/{total_refs} OK, {error_count} errors")
     return result
-
 
 def build_reference_info_with_app(
     app: FaceAnalysis,
@@ -2067,7 +2085,6 @@ def build_reference_info_with_app(
             info.status = "NO_EMBEDDING"
 
     return info
-
 
 def run_reference_embed_stage(
     args: argparse.Namespace,
@@ -2383,7 +2400,6 @@ def run_reference_embed_stage(
     stats["gpu_skipped"] = skipped_devices
     return result, stats
 
-
 def build_unloaded_reference_info(
     reference_id: str,
     raw_paths: Sequence[str],
@@ -2404,11 +2420,9 @@ def build_unloaded_reference_info(
         error_message=reason,
     )
 
-
 # -----------------------------------------------------------------------------
-# Row Builders
+# 结果行构建
 # -----------------------------------------------------------------------------
-
 
 def make_result_base_row(
     run_ctx: RunContext,
@@ -2475,7 +2489,6 @@ def make_result_base_row(
         "error_message": None,
     }
 
-
 def make_cache_image_row(
     run_ctx: RunContext,
     args: argparse.Namespace,
@@ -2525,7 +2538,6 @@ def make_cache_image_row(
         "error_code": error_code,
         "error_message": error_message,
     }
-
 
 def make_cache_face_row(
     run_ctx: RunContext,
@@ -2587,11 +2599,9 @@ def make_cache_face_row(
         "error_message": None,
     }
 
-
 # -----------------------------------------------------------------------------
-# Compare Logic (from cache faces)
+# 比对逻辑（基于缓存人脸）
 # -----------------------------------------------------------------------------
-
 
 def compare_reference_with_cached_faces(
     reference: ReferenceInfo,
@@ -2715,7 +2725,6 @@ def compare_reference_with_cached_faces(
         return [row]
     return rows
 
-
 def sanitize_relative_output_path(path_text: str) -> Path:
     normalized = str(path_text or "").replace("\\", "/").strip()
     if len(normalized) >= 2 and normalized[1] == ":":
@@ -2734,14 +2743,12 @@ def sanitize_relative_output_path(path_text: str) -> Path:
         return Path("unknown.jpg")
     return Path(*parts)
 
-
 def flatten_safe_token(path_text: str) -> str:
     normalized = sanitize_relative_output_path(path_text)
     tokens = [part for part in normalized.parts if part]
     if not tokens:
         return "unknown"
     return "__".join(tokens)
-
 
 def build_annotated_image_output_path(
     annotated_run_dir: Path,
@@ -2793,7 +2800,6 @@ def build_annotated_image_output_path(
     file_name = f"{base_name}__{hash_key}{suffix}"
     return annotated_run_dir / file_name
 
-
 def get_decision_draw_color(decision: str) -> Tuple[int, int, int]:
     mapping: Dict[str, Tuple[int, int, int]] = {
         "MATCH": (40, 200, 40),
@@ -2803,7 +2809,6 @@ def get_decision_draw_color(decision: str) -> Tuple[int, int, int]:
         "NO_EMBEDDING": (180, 120, 255),
     }
     return mapping.get(decision, (200, 200, 200))
-
 
 def draw_outlined_text(
     image: np.ndarray,
@@ -2833,7 +2838,6 @@ def draw_outlined_text(
         thickness,
         cv2.LINE_AA,
     )
-
 
 def write_annotated_match_image(
     annotated_run_dir: Path,
@@ -3006,11 +3010,9 @@ def write_annotated_match_image(
         return False, None, f"cv2.imwrite failed: {output_path}"
     return True, str(output_path), None
 
-
 # -----------------------------------------------------------------------------
-# Cache Stage
+# 缓存阶段
 # -----------------------------------------------------------------------------
-
 
 def run_cache_stage(
     args: argparse.Namespace,
@@ -3528,11 +3530,9 @@ def run_cache_stage(
     stats["task_state_counts"] = state.stage_counts(stage)
     return stats
 
-
 # -----------------------------------------------------------------------------
-# Match Stage
+# 匹配阶段
 # -----------------------------------------------------------------------------
-
 
 def read_cache_bucket_rows(
     cache_root: Path,
@@ -3630,7 +3630,6 @@ def read_cache_bucket_rows(
             if key not in result:
                 result[key] = value
     return result
-
 
 def run_match_stage(
     args: argparse.Namespace,
@@ -3997,11 +3996,9 @@ def run_match_stage(
     stats["task_state_counts"] = state.stage_counts(stage)
     return stats
 
-
 # -----------------------------------------------------------------------------
-# Run Context / Validation
+# 运行上下文与参数校验
 # -----------------------------------------------------------------------------
-
 
 def compute_input_key(args: argparse.Namespace, base_dir: Path) -> str:
     if args.references_manifest_parquet:
@@ -4042,12 +4039,14 @@ def compute_input_key(args: argparse.Namespace, base_dir: Path) -> str:
     payload = {
         "reference_source": reference_source,
         "pairs_csv": str(resolve_path(args.pairs_csv, base_dir)) if args.pairs_csv else None,
+        "max_posts": int(args.max_posts),
+        "missing_ref_policy": args.missing_ref_policy,
+        "missing_post_policy": args.missing_post_policy,
         "post_source": post_source,
         "model_pack": args.model_pack,
         "model_root": str(resolve_path(args.model_root, base_dir)),
     }
     return stable_hash(payload)
-
 
 def compute_stage_keys(
     args: argparse.Namespace,
@@ -4105,7 +4104,6 @@ def compute_stage_keys(
         "match": stable_hash(payload_match),
     }
 
-
 def init_or_resume_run_context(
     args: argparse.Namespace,
     state: SQLiteStateStore,
@@ -4144,7 +4142,6 @@ def init_or_resume_run_context(
     state.set_meta("run_context", context.to_json())
     return context
 
-
 def prepare_stage_resume(
     args: argparse.Namespace,
     state: SQLiteStateStore,
@@ -4180,7 +4177,6 @@ def prepare_stage_resume(
         f"[warn] stage '{stage}' key changed; reset {removed} task rows to ensure correctness"
     )
 
-
 def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
     if not args.output_parquet:
         return
@@ -4189,7 +4185,6 @@ def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
         args.output_root = str(path.with_suffix(""))
     else:
         args.output_root = str(path)
-
 
 def normalize_args(args: argparse.Namespace) -> None:
     args.references_csv = clean_optional_text(args.references_csv)
@@ -4213,6 +4208,8 @@ def normalize_args(args: argparse.Namespace) -> None:
     args.model_root = clean_optional_text(args.model_root)
     args.path_base = clean_optional_text(args.path_base) or "."
     args.reference_scope = clean_optional_text(args.reference_scope) or "active-posts"
+    args.missing_ref_policy = clean_optional_text(args.missing_ref_policy) or "skip"
+    args.missing_post_policy = clean_optional_text(args.missing_post_policy) or "skip"
     args.reference_cache_root = (
         clean_optional_text(args.reference_cache_root) or "output/reference_embedding_cache"
     )
@@ -4230,7 +4227,6 @@ def normalize_args(args: argparse.Namespace) -> None:
     args.gpu_device_ids_list = parsed_gpu_ids
 
     normalize_output_root_from_legacy_arg(args)
-
 
 def validate_args(args: argparse.Namespace) -> None:
     if args.run_mode not in RUN_MODES:
@@ -4268,6 +4264,9 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.reference_small_side_threshold <= 0:
         raise ValueError("reference-small-side-threshold must be > 0")
 
+    if args.max_posts < 0:
+        raise ValueError("max-posts must be >= 0")
+
     if args.max_retries <= 0:
         raise ValueError("max-retries must be > 0")
 
@@ -4288,6 +4287,12 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if args.reference_scope not in {"active-posts", "all-pairs"}:
         raise ValueError("reference-scope must be one of: active-posts, all-pairs")
+
+    if args.missing_ref_policy not in {"skip", "error"}:
+        raise ValueError("missing-ref-policy must be one of: skip, error")
+
+    if args.missing_post_policy not in {"skip", "emit", "error"}:
+        raise ValueError("missing-post-policy must be one of: skip, emit, error")
 
     if args.reference_cache and not args.reference_cache_root:
         raise ValueError("reference-cache-root is required when reference cache is enabled")
@@ -4328,11 +4333,9 @@ def validate_args(args: argparse.Namespace) -> None:
     if not args.gpu_device_ids_list:
         raise ValueError("gpu-device-ids resolved to empty list")
 
-
 # -----------------------------------------------------------------------------
-# CLI
+# 命令行参数
 # -----------------------------------------------------------------------------
-
 
 def parse_args() -> argparse.Namespace:
     cfg_inputs = CONFIG["inputs"]
@@ -4364,6 +4367,24 @@ def parse_args() -> argparse.Namespace:
         choices=["active-posts", "all-pairs"],
         default=cfg_pipeline["reference_scope"],
         help="Reference embedding scope: refs linked to active posts or all pairs",
+    )
+    parser.add_argument(
+        "--max-posts",
+        type=int,
+        default=cfg_pipeline["max_posts"],
+        help="Limit number of post_id loaded from pairs.csv (0 means unlimited)",
+    )
+    parser.add_argument(
+        "--missing-ref-policy",
+        choices=["skip", "error"],
+        default=cfg_pipeline["missing_ref_policy"],
+        help="How to handle pairs whose reference_id is missing from references input",
+    )
+    parser.add_argument(
+        "--missing-post-policy",
+        choices=["skip", "emit", "error"],
+        default=cfg_pipeline["missing_post_policy"],
+        help="How to handle post_id with no post images",
     )
     parser.add_argument(
         "--reference-cache",
@@ -4540,11 +4561,9 @@ def parse_args() -> argparse.Namespace:
 
     return parser.parse_args()
 
-
 # -----------------------------------------------------------------------------
-# Meta
+# 元信息
 # -----------------------------------------------------------------------------
-
 
 def build_meta(
     args: argparse.Namespace,
@@ -4568,6 +4587,9 @@ def build_meta(
             "references_manifest_parquet": args.references_manifest_parquet,
             "references_root": args.references_root,
             "pairs_csv": args.pairs_csv,
+            "max_posts": args.max_posts,
+            "missing_ref_policy": args.missing_ref_policy,
+            "missing_post_policy": args.missing_post_policy,
             "post_images_csv": args.post_images_csv,
             "post_images_manifest_parquet": args.post_images_manifest_parquet,
             "posts_root": args.posts_root,
@@ -4614,11 +4636,9 @@ def build_meta(
         "stats": stats,
     }
 
-
 # -----------------------------------------------------------------------------
-# Main
+# 主流程
 # -----------------------------------------------------------------------------
-
 
 def main() -> None:
     args = parse_args()
@@ -4647,7 +4667,23 @@ def main() -> None:
     if not post_to_refs:
         raise ValueError("No valid pairs loaded from pairs CSV")
 
-    missing_refs = sorted(
+    raw_posts_in_pairs = len(post_to_refs)
+    raw_pair_count = pair_count
+    limited_posts = 0
+    limited_pairs = 0
+    if args.max_posts > 0 and raw_posts_in_pairs > args.max_posts:
+        selected_post_ids = sorted(post_to_refs.keys())[: args.max_posts]
+        post_to_refs = {post_id: post_to_refs[post_id] for post_id in selected_post_ids}
+        pair_count = sum(len(refs) for refs in post_to_refs.values())
+        limited_posts = raw_posts_in_pairs - len(post_to_refs)
+        limited_pairs = raw_pair_count - pair_count
+        print(
+            "[warn] max-posts is enabled; "
+            f"keep first {len(post_to_refs)} post_id by lexical order, "
+            f"drop {limited_posts} posts and {limited_pairs} pairs"
+        )
+
+    missing_ref_ids = sorted(
         {
             reference_id
             for refs in post_to_refs.values()
@@ -4655,10 +4691,36 @@ def main() -> None:
             if reference_id not in references
         }
     )
-    if missing_refs:
-        raise ValueError(
-            f"pairs CSV references not found in references input: {missing_refs[:10]}"
+    missing_ref_pairs_dropped = 0
+    missing_ref_posts_dropped = 0
+    if missing_ref_ids:
+        if args.missing_ref_policy == "error":
+            raise ValueError(
+                "pairs CSV references not found in references input: "
+                f"{missing_ref_ids[:10]}"
+            )
+
+        filtered_post_to_refs: Dict[str, List[str]] = {}
+        for post_id, refs in post_to_refs.items():
+            kept_refs = [reference_id for reference_id in refs if reference_id in references]
+            missing_ref_pairs_dropped += max(len(refs) - len(kept_refs), 0)
+            if kept_refs:
+                filtered_post_to_refs[post_id] = kept_refs
+            else:
+                missing_ref_posts_dropped += 1
+
+        post_to_refs = filtered_post_to_refs
+        pair_count = sum(len(refs) for refs in post_to_refs.values())
+        print(
+            "[warn] missing references detected; "
+            f"policy=skip dropped_ref_ids={len(missing_ref_ids)} "
+            f"dropped_pairs={missing_ref_pairs_dropped} dropped_posts={missing_ref_posts_dropped}"
         )
+        if not post_to_refs:
+            raise ValueError(
+                "No pairs remain after applying missing-ref-policy=skip; "
+                "please check references input"
+            )
 
     target_post_ids = set(post_to_refs.keys())
     if args.post_images_manifest_parquet:
@@ -4676,6 +4738,46 @@ def main() -> None:
         post_images = load_post_images_from_csv(args.post_images_csv, target_post_ids)
     else:
         post_images = load_post_images_from_root(args.posts_root, target_post_ids)
+
+    missing_post_ids = sorted(
+        post_id
+        for post_id in post_to_refs.keys()
+        if not post_images.get(post_id)
+    )
+    missing_post_pairs_dropped = 0
+    if missing_post_ids:
+        if args.missing_post_policy == "error":
+            raise ValueError(
+                "post images not found for post_id in pairs: "
+                f"{missing_post_ids[:10]}"
+            )
+
+        if args.missing_post_policy == "skip":
+            missing_post_id_set = set(missing_post_ids)
+            missing_post_pairs_dropped = sum(
+                len(post_to_refs.get(post_id, [])) for post_id in missing_post_ids
+            )
+            post_to_refs = {
+                post_id: refs
+                for post_id, refs in post_to_refs.items()
+                if post_id not in missing_post_id_set
+            }
+            pair_count = sum(len(refs) for refs in post_to_refs.values())
+            print(
+                "[warn] missing post images detected; "
+                f"policy=skip dropped_posts={len(missing_post_ids)} "
+                f"dropped_pairs={missing_post_pairs_dropped}"
+            )
+            if not post_to_refs:
+                raise ValueError(
+                    "No pairs remain after applying missing-post-policy=skip; "
+                    "please check post images input"
+                )
+        else:
+            print(
+                "[warn] missing post images detected; "
+                f"policy=emit missing_posts={len(missing_post_ids)}"
+            )
 
     reference_image_total = sum(len(paths) for paths in references.values())
 
@@ -4756,8 +4858,29 @@ def main() -> None:
         "Reference scope: "
         f"{args.reference_scope} (people={len(references_for_embedding)}, images={scoped_reference_image_total})"
     )
+    print(f"Missing ref policy: {args.missing_ref_policy}")
+    print(f"Missing post policy: {args.missing_post_policy}")
+    max_posts_text = str(args.max_posts) if args.max_posts > 0 else "unlimited"
+    print(f"Max posts: {max_posts_text}")
     print(f"Pairs (unique): {pair_count}")
+    if limited_posts > 0:
+        print(
+            "Pairs limit applied: "
+            f"raw_posts={raw_posts_in_pairs}, kept_posts={len(post_to_refs)}, "
+            f"raw_pairs={raw_pair_count}, kept_pairs={pair_count}"
+        )
     print(f"Pairs (duplicate removed): {duplicate_pairs}")
+    if missing_ref_ids:
+        print(
+            "Missing refs handling: "
+            f"missing_ref_ids={len(missing_ref_ids)} dropped_pairs={missing_ref_pairs_dropped} "
+            f"dropped_posts={missing_ref_posts_dropped}"
+        )
+    if missing_post_ids:
+        print(
+            "Missing posts handling: "
+            f"missing_posts={len(missing_post_ids)} dropped_pairs={missing_post_pairs_dropped}"
+        )
     print(f"Posts in pairs: {len(post_to_refs)}")
     print(f"Image tasks: {len(image_tasks)}")
     print(f"Model root: {args.model_root}")
@@ -4886,6 +5009,11 @@ def main() -> None:
         "references_scoped_total": len(references_for_embedding),
         "reference_images_scoped_total": scoped_reference_image_total,
         "pairs_total": pair_count,
+        "missing_ref_ids_total": len(missing_ref_ids),
+        "missing_ref_pairs_dropped": missing_ref_pairs_dropped,
+        "missing_ref_posts_dropped": missing_ref_posts_dropped,
+        "missing_post_ids_total": len(missing_post_ids),
+        "missing_post_pairs_dropped": missing_post_pairs_dropped,
         "tasks_total": len(image_tasks),
         "reference_cache": reference_cache_stats,
         "ref_embed": reference_embed_stats,
@@ -5033,7 +5161,6 @@ def main() -> None:
     with open(meta_path, "w", encoding="utf-8") as fp:
         json.dump(meta, fp, ensure_ascii=False, indent=2)
     print(f"Output meta json: {meta_path}")
-
 
 if __name__ == "__main__":
     main()

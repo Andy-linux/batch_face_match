@@ -297,3 +297,114 @@ M3-P0 当前落地项：
 5. URL 读取容错：HTTP 超时、重试、退避参数化（`cache_http_timeout/retries/backoff`）。
 6. 断点续跑一致性：cache stage key 纳入 URL 源配置，切换来源时自动触发该 stage 重置。
 7. 可观测性增强：cache 统计新增 `gpu_worker_processed_images` 与 image source mode 字段。
+
+---
+
+## 9. 本轮在线观测记录（2026-02-26）
+
+本节记录一次真实运行中的吞吐与资源利用快照，并沉淀后续优化路线。
+
+### 9.1 运行阶段确认
+
+观测结论：
+
+1. 先完成了 `cache-post-faces` 阶段，再进入 `match-from-cache`。
+2. cache 阶段完成时日志：
+   - `images=17666`
+   - `speed=11.19 img/s`
+3. 进入 match 阶段后，开始按 bucket 读取 cache 并比对。
+
+### 9.2 在线吞吐快照（match 阶段）
+
+基于 `runtime_state.sqlite3` 连续采样 60 秒得到：
+
+1. `match done` 从 `2080` 增长到 `2232`。
+2. 增量 `152` tasks / `60.12s`，约 `2.53 img/s`。
+3. 同期进程 CPU 约 `181%~183%`（约 2 核）。
+4. 同期 GPU 利用率约 `0%`（此阶段本来就主要是 CPU 比对，不走 GPU 推理）。
+
+### 9.3 本轮问题判定
+
+1. cache 阶段吞吐尚可（约 11 img/s），但多卡利用仍偏低。
+2. match 阶段吞吐明显下降（约 2.5 img/s），且 CPU 利用不高（仅约 2 核）。
+3. 当前资源形态呈现“CPU 未吃满 + GPU 空闲”，与大任务目标不匹配。
+
+### 9.4 已记录优化路线（缓存阶段）
+
+1. **预取消费改为 `as_completed`**：避免 FIFO 头阻塞（Head-of-Line blocking）。
+2. **每 GPU 支持多 worker**（例如 2~4/卡）：提高并行深度，减轻“单卡单 worker”瓶颈。
+3. **参数联动调优**：引入 `cache_workers_per_gpu` 后，下调每 worker 的
+   `prefetch_workers/prefetch_inflight`，避免总并发过量。
+
+### 9.5 已记录优化路线（匹配阶段）
+
+> 本轮新增：match 阶段 CPU 吞吐不足专项。
+
+1. **并行粒度从“每图按 refs 并行”扩展到“图片任务级并行”**：
+   当前线程池主要在单图内按 `refs` 并发；当每图 refs 不多时，线程池吃不满。
+2. **bucket 级流水线化**：
+   将“读 bucket cache”和“当前 bucket 比对”解耦，允许预读下一 bucket。
+3. **小 bucket 合并调度**：
+   降低大量小 bucket 带来的循环/调度开销。
+4. **向量化比对路径**：
+   对同一 image 的多 reference 相似度计算尽量批量化，减少 Python 循环开销。
+5. **进度口径修正**：
+   当前 `match-progress` 的分母为动态 `tasks_total`，会出现“bucket 很早但进度 100%”的视觉误导；
+   改为基于静态总任务量或双指标展示（已发现/已完成）。
+
+### 9.6 下一步执行顺序（建议）
+
+1. P0：cache 预取 `as_completed` + `cache_workers_per_gpu`（先拿到可见吞吐增益）。
+2. P1：match 阶段任务级并行（核心解决低 CPU 利用）。
+3. P1：match 进度口径修正（提升可观测性与判断准确度）。
+
+### 9.7 match 阶段优化细化（新增）
+
+> 触发背景：在线观测到 match 吞吐约 `2.53 img/s`，进程 CPU 约 `181%~183%`（约 2 核），
+> GPU 基本空闲；与大任务期望不匹配。
+
+#### 9.7.1 当前瓶颈拆解
+
+1. **并行粒度不对称**：
+   `run_match_stage` 外层按 `bucket -> post -> image` 串行推进，`match_workers`
+   仅在“单图内 refs”上并发；当每图 refs 较少时线程池难吃满。
+2. **标注图额外 I/O 开销高**：
+   `emit_annotated_images=True` 时，match 阶段会再次读取原图（URL 场景会二次下载）并写盘。
+3. **bucket 读取 Python 化成本高**：
+   `read_cache_bucket_rows` 目前走 `to_pylist()`，对象化开销与 GC 压力较大。
+4. **进度口径误导**：
+   当前 `match-progress` 使用动态 `tasks_total`，会出现“bucket 早期但进度 100%”现象。
+
+#### 9.7.2 优化路线（按优先级）
+
+##### P0（先做，低风险高收益）
+
+1. **生产跑默认关闭标注图**：
+   大任务默认 `emit_annotated_images=False`，仅在抽样/排障场景开启。
+2. **refs 并发阈值化**：
+   当单图 refs 数较少（如 `<=4`）时走同步分支，避免 futures 调度开销。
+3. **进度口径修正**：
+   改为静态总任务量，或同时输出“静态总量进度 + 已发现任务进度”。
+
+##### P1（结构性优化）
+
+1. **任务级并行主导**：
+   从“单图内 refs 并行”升级为“图片任务级并行”主路径。
+2. **bucket 预读流水线**：
+   当前 bucket 计算时并发预读下一 bucket，隐藏一部分 parquet 读取耗时。
+3. **小 bucket 合并调度**：
+   避免大量小 bucket 带来的循环与调度固定成本。
+
+##### P2（深度优化）
+
+1. **减少 `to_pylist()` 热路径开销**：
+   尽量在列批级别处理，降低 Python dict/list 构造量。
+2. **向量化比对增强**：
+   复用批量矩阵计算路径，减少 Python 层循环次数。
+
+#### 9.7.3 验收目标（match 专项）
+
+1. 在相同输入和硬件下，match 吞吐显著提升（目标先提升 1.5x 以上）。
+2. CPU 利用率从“约 2 核”提升到更接近可用核心规模。
+3. 进度日志与实际 bucket 进展一致，消除误导性“早期 100%”。
+4. 结果一致性不变（行数、decision 分布、失败语义保持可比）。

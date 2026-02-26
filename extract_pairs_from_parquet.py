@@ -1,20 +1,19 @@
 """
-Convert model_name <-> post_id parquet mapping into pairs.csv.
+将 model_name <-> post_id 的 parquet 映射转换为 pairs.csv。
 
-Main use case:
-- Source mapping table in parquet with columns like: model_name, post_id
-- Reference images under: <ref_root>/<model_name>/*
-- Post images under: <post_root>/<post_id>/*
+主要用途：
+- 源映射表为 parquet，包含如 model_name、post_id 等列
+- 参考图目录：<ref_root>/<model_name>/*
+- post 图目录：<post_root>/<post_id>/*
 
-Output:
-- pairs CSV (person_id, post_id) for batch_face_match.py --pairs-csv
-- optional ref/post image manifest parquet files for path-indexed runs
+输出：
+- pairs CSV（person_id, post_id），供 batch_face_match.py 的 --pairs-csv 使用
+- 可选：参考图/post 图的 manifest parquet（用于按路径索引的批处理）
 
-By default, the script validates folder existence/image availability, and writes
-deduplicated pairs via an on-disk SQLite key table (memory friendly).
+默认情况下，脚本会校验目录是否存在、是否包含图片，并通过磁盘 SQLite
+键表去重后写出 pairs（内存更友好）。
 
-You can also switch to direct export mode (no folder validation + no dedupe)
-to dump all mapping rows quickly.
+也可切换为直出模式（不校验目录 + 不去重），用于快速导出全部映射行。
 """
 
 from __future__ import annotations
@@ -36,38 +35,54 @@ import pyarrow.parquet as pq
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 
 # -----------------------------------------------------------------------------
-# Config Zone
+# 配置区（作为默认值，可被命令行参数覆盖）
 # -----------------------------------------------------------------------------
 
 CONFIG = {
     "inputs": {
-        # Source parquet mapping table (required)
+        # 源 parquet 映射表（必填）：需要包含 model_column/post_column 指定的列
         "links_parquet": "/mnt/media_assets/insightface/media_items_post_links.parquet",
-        # Optional for folder validation / manifest build
+        # 参考图根目录：一级子目录名应对应 model_name/person_id
+        # 目录校验或生成参考图 manifest 时会使用
         "ref_root": "/mnt/media_assets/insightface/input/ref",
+        # post 图根目录：一级子目录名应对应 post_id
+        # 目录校验或生成 post manifest 时会使用
         "post_root": "/mnt/media_assets/insightface/input/test_post",
     },
     "outputs": {
-        # Required
+        # 必填输出：pairs.csv，列为 person_id,post_id
         "pairs_csv": "/mnt/media_assets/insightface/input/pairs_test.csv",
-        # Optional report
+        # 可选输出：统计报告 JSON
         "report_json": "/mnt/media_assets/insightface/output/extract_report_test.json",
-        # Optional manifests for batch_face_match.py manifest mode
+        # 可选输出：供 batch_face_match.py manifest 模式使用的参考图 manifest
         "ref_manifest_parquet": "/mnt/media_assets/insightface/input/ref_images_manifest.parquet",
+        # 可选输出：供 batch_face_match.py manifest 模式使用的 post 图 manifest
         "post_manifest_parquet": "/mnt/media_assets/insightface/input/test_post_images_manifest.parquet",
     },
     "columns": {
+        # parquet 中表示人员（model）的列名
         "model_column": "model_name",
+        # parquet 中表示 post 的列名
         "post_column": "post_id",
     },
     "pipeline": {
-        "manifest_scope": "pair-targeted",  # pair-targeted | all-folders
+        # manifest 扫描范围：
+        # - pair-targeted：仅扫描有效 pair 涉及的 id
+        # - all-folders：扫描根目录下全部一级目录
+        "manifest_scope": "pair-targeted",
+        # parquet 分批读取行数；增大可提升吞吐，但会增加内存占用
         "batch_size": 200_000,
+        # 每处理多少源行打印一次进度；设为 0 表示不打印
         "log_every_rows": 1_000_000,
+        # 为 True 时，目录存在但没有图片也允许输出该 pair
         "include_empty_folders": False,
+        # 为 True 时校验 ref/post 目录存在性和图片数量规则
         "validate_folders": True,
+        # 为 True 时按 (person_id, post_id) 去重
         "dedupe_pairs": True,
+        # 为 True 时递归扫描目录中的图片文件
         "recursive_scan": True,
+        # 输出 CSV 编码
         "encoding": "utf-8",
     },
 }
@@ -106,102 +121,102 @@ def parse_args() -> argparse.Namespace:
     cfg_pipeline = CONFIG["pipeline"]
 
     parser = argparse.ArgumentParser(
-        description="Extract person_id/post_id pairs from parquet mapping."
+        description="从 parquet 映射中提取 person_id/post_id 配对。"
     )
     parser.add_argument(
         "--links-parquet",
         default=cfg_inputs["links_parquet"],
-        help="Source parquet path, contains model_name and post_id columns",
+        help="源 parquet 路径，需包含 model_name 和 post_id 列",
     )
     parser.add_argument(
         "--ref-root",
         default=cfg_inputs["ref_root"],
-        help="Reference root, folder name should match model_name/person_id",
+        help="参考图根目录，目录名应与 model_name/person_id 对应",
     )
     parser.add_argument(
         "--post-root",
         default=cfg_inputs["post_root"],
-        help="Post root, folder name should match post_id",
+        help="post 图根目录，目录名应与 post_id 对应",
     )
     parser.add_argument(
         "--output-pairs-csv",
         default=cfg_outputs["pairs_csv"],
-        help="Output CSV path, columns: person_id,post_id",
+        help="输出 CSV 路径，列为 person_id,post_id",
     )
     parser.add_argument(
         "--output-report-json",
         default=cfg_outputs["report_json"],
-        help="Optional report json path",
+        help="可选：报告 JSON 输出路径",
     )
     parser.add_argument(
         "--output-ref-manifest-parquet",
         default=cfg_outputs["ref_manifest_parquet"],
-        help="Optional output parquet for reference images manifest",
+        help="可选：参考图 manifest 的输出 parquet 路径",
     )
     parser.add_argument(
         "--output-post-manifest-parquet",
         default=cfg_outputs["post_manifest_parquet"],
-        help="Optional output parquet for post images manifest",
+        help="可选：post 图 manifest 的输出 parquet 路径",
     )
     parser.add_argument(
         "--manifest-scope",
         choices=["pair-targeted", "all-folders"],
         default=cfg_pipeline["manifest_scope"],
         help=(
-            "Manifest scope: pair-targeted scans only ids appearing in valid rows; "
-            "all-folders scans all first-level folders"
+            "manifest 扫描范围：pair-targeted 仅扫描有效行涉及的 id；"
+            "all-folders 扫描全部一级目录"
         ),
     )
     parser.add_argument(
         "--model-column",
         default=cfg_columns["model_column"],
-        help="Model/person column name in parquet",
+        help="parquet 中模型/人员列名",
     )
     parser.add_argument(
         "--post-column",
         default=cfg_columns["post_column"],
-        help="Post column name in parquet",
+        help="parquet 中 post 列名",
     )
     parser.add_argument(
         "--batch-size",
         type=int,
         default=cfg_pipeline["batch_size"],
-        help="Parquet iter batch size",
+        help="parquet 分批迭代读取的 batch 大小",
     )
     parser.add_argument(
         "--log-every-rows",
         type=int,
         default=cfg_pipeline["log_every_rows"],
-        help="Progress log interval by source rows",
+        help="按源数据行数打印进度的间隔",
     )
     parser.add_argument(
         "--include-empty-folders",
         action=argparse.BooleanOptionalAction,
         default=cfg_pipeline["include_empty_folders"],
-        help="If true, allow pairs even when folder exists but has zero image files",
+        help="为 true 时，目录存在但无图片也允许保留该 pair",
     )
     parser.add_argument(
         "--validate-folders",
         action=argparse.BooleanOptionalAction,
         default=cfg_pipeline["validate_folders"],
-        help="Validate that ref/post folders exist (and image count rules pass)",
+        help="校验 ref/post 目录是否存在（并检查图片数量规则）",
     )
     parser.add_argument(
         "--dedupe-pairs",
         action=argparse.BooleanOptionalAction,
         default=cfg_pipeline["dedupe_pairs"],
-        help="Dedupe by (person_id,post_id). Use --no-dedupe-pairs to export all rows",
+        help="按 (person_id,post_id) 去重；用 --no-dedupe-pairs 可导出全部行",
     )
     parser.add_argument(
         "--recursive-scan",
         action=argparse.BooleanOptionalAction,
         default=cfg_pipeline["recursive_scan"],
-        help="Scan images recursively under each model/post folder",
+        help="在每个 model/post 目录下递归扫描图片",
     )
     parser.add_argument(
         "--encoding",
         default=cfg_pipeline["encoding"],
-        help="Output CSV encoding",
+        help="输出 CSV 编码",
     )
     return parser.parse_args()
 
