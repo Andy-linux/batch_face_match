@@ -83,7 +83,7 @@
 
 | `CONFIG` 路径 | CLI 参数 | 说明 |
 |---|---|---|
-| `pipeline.run_mode` | `--run-mode` | 运行模式：`full`（两阶段全跑） / `cache-post-faces`（只缓存） / `match-from-cache`（只匹配）。 |
+| `pipeline.run_mode` | `--run-mode` | 运行模式：`full`（cache+match；若开启标注则追加 annotate 阶段） / `cache-post-faces`（只缓存） / `match-from-cache`（只匹配；若开启标注则追加 annotate 阶段）。 |
 | `pipeline.resume` | `--resume / --no-resume` | 是否断点续跑（默认开启）。状态存在 SQLite（`--state-db`）。 |
 | `pipeline.strict_stage_key` | `--strict-stage-key / --no-strict-stage-key` | 当某个 stage 的关键配置变化时，是否直接报错（开启）或自动清空该 stage 状态后继续（关闭，默认）。 |
 | `pipeline.reference_scope` | `--reference-scope` | 参考图预处理范围：`active-posts`（只处理当前有图片的 post 关联到的人）/ `all-pairs`（处理 pairs 里所有人）。 |
@@ -96,7 +96,7 @@
 关于 `--resume` 的三个关键点：
 
 1. 脚本会计算一个全局 `input_key`（输入源与模型路径等的哈希）。当 `--resume` 且 `state_db` 里已有 `input_key` 时，如果不一致会报错，提示用 `--no-resume` 或换 `--state-db`。
-2. 每个阶段（`ref_embed`/`cache`/`match`）还有独立 `stage_key`。若 `stage_key` 变化：
+2. 每个阶段（`ref_embed`/`cache`/`match`/`annotate`）还有独立 `stage_key`。若 `stage_key` 变化：
    - `strict_stage_key=true`：直接报错。
    - `strict_stage_key=false`：自动清空该阶段 task_state，再按新配置重跑该阶段。
 3. `state_db` 里会保存 `run_context`（包含本次 run 的输出目录）。当 `--resume` 打开时，会继续写到旧的输出目录（即使你改了 `--output-root/--cache-root`，也不会生效）。
@@ -109,8 +109,8 @@
 |---|---|---|
 | `output.result_root` | `--output-root` | 匹配结果根目录。实际写入目录为：`<output-root>/match_run_<timestamp>_part_xxxxxx.parquet`（同目录滚动文件）。 |
 | `output.cache_root` | `--cache-root` | post 人脸缓存根目录。实际写入目录为：`<cache-root>/post_bucket/<bucket>/cache_run_<timestamp>_part_xxxxxx.parquet`。 |
-| `output.annotated_image_root` | `--annotated-image-root` | 标注图输出根目录。启用 `--emit-annotated-images` 后直接写入该目录（扁平文件名，不保留原路径层级）。 |
-| `output.emit_annotated_images` | `--emit-annotated-images / --no-emit-annotated-images` | 是否输出带框标注图。 |
+| `output.annotated_image_root` | `--annotated-image-root` | 标注图输出根目录。启用 `--emit-annotated-images` 后由独立 `annotate` 阶段写入该目录（扁平文件名，不保留原路径层级）。 |
+| `output.emit_annotated_images` | `--emit-annotated-images / --no-emit-annotated-images` | 是否启用标注图阶段。关闭时仅执行 cache+match 主链路，吞吐不受标注 I/O 影响。 |
 | `output.reference_cache_root` | `--reference-cache-root` | 参考图 embedding 缓存目录（`--reference-cache` 开启时生效）。 |
 | `output.cache_input_root` | `--cache-input-root` | `match-from-cache` 读缓存用的目录。为空则默认读取当前 run 的 `cache_run_dir`。 |
 | `output.meta_json` | `--output-meta-json` | 运行元信息 JSON 输出路径。若传空/`none`，则落到 `result_run_dir/run_meta.json`。 |
@@ -131,7 +131,7 @@
 ### 3.4 `io`
 
 > 当前默认并发值按“每 GPU worker”粒度设置：
-> `prefetch_workers=6`、`prefetch_inflight=16`、`match_workers=48`、`gpu_result_queue_size=512`。
+> `prefetch_workers=32`、`prefetch_inflight=64`、`match_workers=48`、`gpu_result_queue_size=512`。
 > `prefetch_*` 是每个 cache worker 的值，总并发约为 `worker_count * prefetch_workers`。
 
 | `CONFIG` 路径 | CLI 参数 | 说明 |

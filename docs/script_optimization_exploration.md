@@ -57,7 +57,7 @@
 1. 将 `run_key` 改为 `input_key`：
    - 去掉 `run_mode`，仅包含输入来源、模型关键参数、输出分桶等。
 2. 引入 `stage_key`：
-   - 针对 `ref_embed`、`cache`、`match` 分别计算。
+   - 针对 `ref_embed`、`cache`、`match`、`annotate` 分别计算。
 3. 恢复策略：
    - `input_key` 一致：允许复用运行上下文。
    - 某 stage 的 `stage_key` 变更：仅重置该 stage 任务状态。
@@ -408,3 +408,112 @@ M3-P0 当前落地项：
 2. CPU 利用率从“约 2 核”提升到更接近可用核心规模。
 3. 进度日志与实际 bucket 进展一致，消除误导性“早期 100%”。
 4. 结果一致性不变（行数、decision 分布、失败语义保持可比）。
+
+---
+
+## 10. 最新状态更新（2026-02-26）
+
+> 本节为“当前代码已落地状态 + 近期执行计划”快照，优先以 `batch_face_match.py` 现状为准。
+
+### 10.1 已落地能力（代码已实现）
+
+1. **`state_db` 跨模式复用已完成**
+   - 已由 `run_key` 迁移为 `input_key`，并引入分阶段 `stage_key`（`ref_embed/cache/match/annotate`）。
+   - `stage_key` 变更时只重置对应 stage；支持 `--strict-stage-key` 严格模式。
+   - 兼容旧库：检测到 legacy task rows（无 stage_key）会按 stage 自动清理并提示。
+
+2. **参考图范围裁剪已完成（P0）**
+   - 已支持 `reference_scope=active-posts|all-pairs`。
+   - `active-posts` 下仅处理当前有有效 post 图任务关联到的 reference 子集。
+   - 已落地 missing 策略：`missing_ref_policy`、`missing_post_policy`。
+
+3. **参考 embedding 持久化缓存已完成（P0）**
+   - 已支持 `reference_cache` + `reference_cache_root`。
+   - 命中/未命中/写入统计已输出到终端和 meta。
+
+4. **参考阶段多 GPU 并行已完成（P1）**
+   - 参考图阶段已支持按 `gpu_device_ids` + `gpu_task_split` 分片并行。
+   - 启动时打印 `providers / requested / usable / device split`。
+   - 已输出每 worker refs/images 处理统计。
+
+5. **cache 阶段吞吐优化已落地（Now + Next）**
+   - 新增 `prefetch_consume_mode=fifo|as-completed`，默认 `as-completed`（减轻 HOL 阻塞）。
+   - 新增 `cache_workers_per_gpu` + `cache_prefetch_autoscale`。
+   - autoscale 已加安全约束：有效 worker 数受 prefetch 预算上限限制，避免并发失控。
+   - 输出 effective 参数与 worker 分配统计到日志/meta。
+
+6. **match 阶段并行优化已落地（Now + Next）**
+   - 新增 `match_parallel_mode=refs|tasks`（当前默认 `tasks`）。
+   - 新增 bucket 流水线与调度参数：
+     - `match_bucket_prefetch`
+     - `match_bucket_merge_min_images`
+   - 进度口径已修正：同时维护 `tasks_total_static` 与 `tasks_discovered`。
+
+7. **标注图两阶段流水线已落地（Now）**
+   - match 阶段不再同步写标注图；标注改为独立 `annotate` 阶段（位于 match 之后）。
+   - `emit_annotated_images=False` 时仅运行 cache+match 主链路，避免标注 I/O 干扰主吞吐。
+   - `annotated_sample_rate` 仍按 task_key 稳定采样，且采样/路径配置只影响 annotate 的 `stage_key`。
+
+8. **参数解析与校验增强已落地**
+   - `normalize_args` 统一清洗空字符串/`None` 文本，标准化 URL/扩展名/GPU 列表。
+   - 新增参数范围校验：采样率、worker 数、bucket merge 阈值等。
+   - 运行 meta 已包含关键新参数与 cache effective 参数快照。
+
+### 10.2 当前默认值（代码快照）
+
+> 以下为当前 `CONFIG` 默认，不等同于“生产推荐值”。
+
+1. `emit_annotated_images=True`
+2. `annotated_sample_rate=1.0`
+3. `prefetch_workers=32`
+4. `prefetch_inflight=64`
+5. `cache_workers_per_gpu=4`
+6. `cache_prefetch_autoscale=True`
+7. `prefetch_consume_mode=as-completed`
+8. `match_workers=48`
+9. `match_ref_async_threshold=4`
+10. `match_parallel_mode=tasks`
+11. `match_bucket_prefetch=True`
+12. `match_bucket_merge_min_images=0`
+
+### 10.3 现阶段风险与注意点
+
+1. 当前默认值偏“激进吞吐”导向，生产首跑建议按数据规模与硬件先降并发灰度。
+2. `emit_annotated_images=True` + `sample_rate=1.0` 在大任务下会放大 I/O 和写盘成本。
+3. `match_parallel_mode=tasks` 通常吞吐更高，但内存与对象分配压力也更高。
+4. `cache_prefetch_autoscale` 建议保持开启；关闭后总并发会按 worker 数放大。
+5. URL 模式仍受上游网络尾延迟影响，需结合超时/重试参数和样本压测调优。
+
+---
+
+## 11. 下一步计划（2026-02-27 起）
+
+### 11.1 P0：参数基线与灰度策略固化（优先）
+
+1. 形成三档推荐参数模板（小流量 / 常规 / 大吞吐），覆盖 CPU/GPU/内存约束。
+2. 对 `refs` vs `tasks`、`fifo` vs `as-completed` 做 A/B 压测并沉淀推荐条件。
+3. 补充“生产保守默认”建议（尤其标注图开关和采样率）。
+
+### 11.2 P1：match 热路径继续降本
+
+1. 优化 `read_cache_bucket_rows` 的 Python 对象化成本（减少 `to_pylist()` 热路径）。
+2. 扩展向量化比对路径，降低 `tasks` 模式下 Python 循环开销。
+3. 评估自适应 bucket 合并策略（按历史吞吐和任务密度动态调度）。
+
+### 11.3 P1：可观测性与稳定性增强
+
+1. 在 meta 增加更细粒度耗时分解（读 cache / 比对 / 写盘 / 标注图）。
+2. 增加参数组合告警（例如过高 inflight 导致潜在内存风险）。
+3. 增加每卡/每 worker 吞吐与失败类型分布，便于快速定位瓶颈。
+
+### 11.4 P2：测试与文档收敛
+
+1. 增补轻量 pytest（参数归一化、参数校验、stage resume 行为）。
+2. 更新 `docs/batch_face_match_config.md`，补全新参数解释与示例。
+3. 补充一套“单机多卡 + URL 模式”的标准回归命令清单。
+
+### 11.5 验收口径（下一轮）
+
+1. 相同输入下，match 吞吐较基线继续提升，且 CPU 利用更接近可用核心规模。
+2. cache 阶段吞吐更平稳（尾延迟波动下降），无明显 OOM/错误风暴。
+3. 日志和 meta 可直接回答“慢在哪、卡在哪、该调哪个参数”。

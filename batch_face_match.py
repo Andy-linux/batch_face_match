@@ -28,7 +28,7 @@ import time
 import uuid
 import zlib
 from collections import OrderedDict, defaultdict, deque
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -132,7 +132,7 @@ CONFIG = {
         # - all-pairs：处理 pairs 中全部关联参考图
         "reference_scope": "active-posts",
         # 从 pairs.csv 载入 post_id 的上限；0 表示不限制（用于小流量试跑）
-        "max_posts": 1000,
+        "max_posts": 100000,
         # pairs 中 reference_id 不在 references 输入里的处理策略：skip | error
         "missing_ref_policy": "skip",
         # pairs 中 post_id 没有可用 post 图的处理策略：skip | emit | error
@@ -156,7 +156,9 @@ CONFIG = {
         # 标注图输出根目录
         "annotated_image_root": "output/match_annotated_images",
         # 是否输出标注图（仅匹配阶段有效）
-        "emit_annotated_images": True,
+        "emit_annotated_images": False,
+        # 标注图采样率（0~1，按 task_key 稳定采样；1 表示全量输出）
+        "annotated_sample_rate": 0.0,
         # 参考图 embedding 缓存目录
         "reference_cache_root": "output/reference_embedding_cache",
         # match-from-cache 输入目录；为空时默认读取当前 run 的 cache 目录
@@ -191,6 +193,12 @@ CONFIG = {
         "prefetch_workers": 32,
         # 每个 GPU worker 的预取并发窗口
         "prefetch_inflight": 64,
+        # 每张 GPU 卡启动的 cache worker 数
+        "cache_workers_per_gpu": 4,
+        # 是否按 cache_workers_per_gpu 自动缩放每 worker 预取参数
+        "cache_prefetch_autoscale": True,
+        # 预取结果消费模式：fifo | as-completed
+        "prefetch_consume_mode": "as-completed",
         # 远端取图 URL 基地址；为空时按 task.image_path 原值读取
         "cache_image_base_url": "https://data.example-media.test",
         # URL 模式下拼接的图片扩展名（不带点）
@@ -203,6 +211,14 @@ CONFIG = {
         "cache_http_backoff": 0.3,
         # 匹配阶段 CPU 侧 worker 数（用于消费 cache 行）
         "match_workers": 48,
+        # 单图 reference 数量超过该阈值时才启用异步并发
+        "match_ref_async_threshold": 4,
+        # 匹配并发模式：refs（按参考图并发）| tasks（按图片任务并发）
+        "match_parallel_mode": "tasks",
+        # 是否启用 bucket 级 cache 预取流水线
+        "match_bucket_prefetch": True,
+        # 小 bucket 合并阈值（按图片任务数）；0 表示不合并
+        "match_bucket_merge_min_images": 0,
         # GPU 设备列表，逗号分隔
         "gpu_device_ids": "0,1",
         # GPU 任务分发策略：post-hash（同 post 稳定落同卡）| round-robin
@@ -539,6 +555,16 @@ def parse_int_list(value: str) -> List[int]:
 def stable_hash(payload: dict) -> str:
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha1(text.encode("utf-8")).hexdigest()
+
+def stable_sample_by_key(task_key: str, sample_rate: float) -> bool:
+    rate = float(sample_rate)
+    if rate <= 0.0:
+        return False
+    if rate >= 1.0:
+        return True
+    digest = hashlib.sha1(task_key.encode("utf-8")).hexdigest()
+    bucket = int(digest[:16], 16)
+    return (bucket / float(0xFFFFFFFFFFFFFFFF)) < rate
 
 def build_reference_profile_signature(
     args: argparse.Namespace,
@@ -1061,6 +1087,7 @@ def iter_prefetched_images(
     load_image: Callable[[str], Optional[np.ndarray]],
     workers: int,
     inflight: int,
+    consume_mode: str = "fifo",
 ) -> Iterator[Tuple[ImageTask, str, Optional[np.ndarray], Optional[str]]]:
     if not tasks:
         return
@@ -1087,28 +1114,62 @@ def iter_prefetched_images(
 
     task_iter = iter(tasks)
     max_inflight = max(1, inflight)
+    consume_mode_normalized = (consume_mode or "fifo").strip().lower()
     with ThreadPoolExecutor(max_workers=max(1, workers)) as executor:
-        queue: deque[Tuple[ImageTask, str, Future]] = deque()
+        if consume_mode_normalized == "as-completed":
+            future_map: Dict[Future, Tuple[ImageTask, str]] = {}
 
-        while len(queue) < max_inflight:
-            try:
-                queue.append(submit_task(executor, next(task_iter)))
-            except StopIteration:
-                break
+            while len(future_map) < max_inflight:
+                try:
+                    task, source, future = submit_task(executor, next(task_iter))
+                except StopIteration:
+                    break
+                future_map[future] = (task, source)
 
-        while queue:
-            task, source, future = queue.popleft()
-            try:
-                image = future.result()
-                read_error = None
-            except Exception as exc:
-                image = None
-                read_error = str(exc)
-            yield task, source, image, read_error
-            try:
-                queue.append(submit_task(executor, next(task_iter)))
-            except StopIteration:
-                pass
+            while future_map:
+                completed_future = None
+                for future in as_completed(list(future_map.keys())):
+                    completed_future = future
+                    break
+                if completed_future is None:
+                    break
+
+                task, source = future_map.pop(completed_future)
+                try:
+                    image = completed_future.result()
+                    read_error = None
+                except Exception as exc:
+                    image = None
+                    read_error = str(exc)
+                yield task, source, image, read_error
+
+                try:
+                    next_task, next_source, next_future = submit_task(executor, next(task_iter))
+                    future_map[next_future] = (next_task, next_source)
+                except StopIteration:
+                    pass
+        else:
+            queue: deque[Tuple[ImageTask, str, Future]] = deque()
+
+            while len(queue) < max_inflight:
+                try:
+                    queue.append(submit_task(executor, next(task_iter)))
+                except StopIteration:
+                    break
+
+            while queue:
+                task, source, future = queue.popleft()
+                try:
+                    image = future.result()
+                    read_error = None
+                except Exception as exc:
+                    image = None
+                    read_error = str(exc)
+                yield task, source, image, read_error
+                try:
+                    queue.append(submit_task(executor, next(task_iter)))
+                except StopIteration:
+                    pass
 
 # -----------------------------------------------------------------------------
 # 检测与特征提取
@@ -3215,7 +3276,7 @@ def run_cache_stage(
             if existing is not None:
                 return existing
             session = create_http_session(
-                pool_size=max(1, int(args.prefetch_workers)),
+                pool_size=max(1, int(effective_prefetch_workers)),
                 retries=int(args.cache_http_retries),
                 backoff_seconds=float(args.cache_http_backoff),
             )
@@ -3243,7 +3304,8 @@ def run_cache_stage(
 
         print(
             f"[DEBUG] Worker {worker_id} ({device_label}): starting to process {len(shard_tasks)} tasks "
-            f"(prefetch_workers={args.prefetch_workers}, prefetch_inflight={args.prefetch_inflight})"
+            f"(prefetch_workers={effective_prefetch_workers}, prefetch_inflight={effective_prefetch_inflight}, "
+            f"consume_mode={args.prefetch_consume_mode})"
         )
 
         worker_error: Optional[str] = None
@@ -3252,8 +3314,9 @@ def run_cache_stage(
                 tasks=shard_tasks,
                 resolve_source=resolve_source,
                 load_image=load_source,
-                workers=int(args.prefetch_workers),
-                inflight=int(args.prefetch_inflight),
+                workers=int(effective_prefetch_workers),
+                inflight=int(effective_prefetch_inflight),
+                consume_mode=args.prefetch_consume_mode,
             )
             for task_idx, (task, image_source, image, read_error) in enumerate(image_iter, 1):
                 result = process_cache_task_with_app(
@@ -3319,6 +3382,9 @@ def run_cache_stage(
         max_open_partitions=args.max_open_cache_partitions,
     )
 
+    effective_prefetch_workers = int(args.prefetch_workers)
+    effective_prefetch_inflight = int(args.prefetch_inflight)
+
     stats = {
         "recovered_running": recovered,
         "tasks_total": len(tasks),
@@ -3333,6 +3399,12 @@ def run_cache_stage(
         "image_base_url": args.cache_image_base_url,
         "prefetch_workers_per_worker": int(args.prefetch_workers),
         "prefetch_inflight_per_worker": int(args.prefetch_inflight),
+        "cache_workers_per_gpu": int(args.cache_workers_per_gpu),
+        "cache_workers_per_gpu_effective": int(args.cache_workers_per_gpu),
+        "cache_prefetch_autoscale": bool(args.cache_prefetch_autoscale),
+        "prefetch_workers_effective_per_worker": effective_prefetch_workers,
+        "prefetch_inflight_effective_per_worker": effective_prefetch_inflight,
+        "prefetch_consume_mode": args.prefetch_consume_mode,
         "gpu_worker_processed_images": defaultdict(int),
     }
 
@@ -3383,6 +3455,10 @@ def run_cache_stage(
     available = ort.get_available_providers()
     cuda_available = "CUDAExecutionProvider" in available
     requested_devices = list(dict.fromkeys(args.gpu_device_ids_list))
+    usable_gpu_devices: List[int] = []
+
+    requested_workers_per_gpu = int(args.cache_workers_per_gpu)
+    effective_workers_per_gpu = requested_workers_per_gpu
 
     if cuda_available and requested_devices:
         worker_devices = []
@@ -3401,16 +3477,59 @@ def run_cache_stage(
                     raise RuntimeError(
                         f"CUDA not active, providers={active_providers}"
                     )
-                worker_devices.append(int(device_id))
+                usable_gpu_devices.append(int(device_id))
             except Exception as exc:
                 print(f"[warn] skip gpu:{device_id} (init failed): {exc}")
-        if not worker_devices:
+        if usable_gpu_devices:
+            if args.cache_prefetch_autoscale:
+                effective_workers_per_gpu = max(
+                    1,
+                    min(
+                        requested_workers_per_gpu,
+                        int(args.prefetch_workers),
+                        int(args.prefetch_inflight),
+                    ),
+                )
+                if effective_workers_per_gpu < requested_workers_per_gpu:
+                    print(
+                        "[warn] cache-workers-per-gpu reduced by autoscale: "
+                        f"requested={requested_workers_per_gpu} "
+                        f"effective={effective_workers_per_gpu} "
+                        f"(prefetch_workers={args.prefetch_workers}, "
+                        f"prefetch_inflight={args.prefetch_inflight})"
+                    )
+            worker_devices = []
+            for device_id in usable_gpu_devices:
+                worker_devices.extend([device_id] * effective_workers_per_gpu)
+        else:
             print("[warn] no usable GPU device found, fallback to CPU worker")
             worker_devices = [None]
     else:
         if not cuda_available:
             print("[warn] CUDAExecutionProvider unavailable, fallback to CPU worker")
         worker_devices = [None]
+
+    using_gpu_workers = bool(worker_devices) and all(device is not None for device in worker_devices)
+    autoscale_divisor = effective_workers_per_gpu if (args.cache_prefetch_autoscale and using_gpu_workers) else 1
+    if args.cache_prefetch_autoscale:
+        effective_prefetch_workers = max(1, int(args.prefetch_workers) // autoscale_divisor)
+        effective_prefetch_inflight = max(1, int(args.prefetch_inflight) // autoscale_divisor)
+    else:
+        effective_prefetch_workers = int(args.prefetch_workers)
+        effective_prefetch_inflight = int(args.prefetch_inflight)
+
+    stats["cache_workers_per_gpu_effective"] = int(effective_workers_per_gpu)
+    stats["prefetch_workers_effective_per_worker"] = int(effective_prefetch_workers)
+    stats["prefetch_inflight_effective_per_worker"] = int(effective_prefetch_inflight)
+    stats["gpu_devices_usable"] = list(usable_gpu_devices)
+    stats["cache_workers_total"] = len(worker_devices)
+    print(
+        "Cache workers/prefetch: "
+        f"workers_per_gpu(requested={requested_workers_per_gpu}, effective={effective_workers_per_gpu}) "
+        f"autoscale={args.cache_prefetch_autoscale} "
+        f"configured=(workers={args.prefetch_workers}, inflight={args.prefetch_inflight}) "
+        f"effective=(workers={effective_prefetch_workers}, inflight={effective_prefetch_inflight})"
+    )
 
     assignments = split_tasks_for_devices(
         claimable_tasks=claimable_tasks,
@@ -3421,7 +3540,7 @@ def run_cache_stage(
     assignment_info = {}
     for device_id, shard in assignments:
         label = "cpu" if device_id is None else f"gpu:{device_id}"
-        assignment_info[label] = len(shard)
+        assignment_info[label] = int(assignment_info.get(label, 0)) + len(shard)
 
     print(f"Cache stage device split ({args.gpu_task_split}): {assignment_info}")
     if args.cache_image_base_url:
@@ -3642,7 +3761,6 @@ def run_match_stage(
     post_to_refs: Dict[str, List[str]],
     post_images: Dict[str, List[Tuple[str, str]]],
     cache_input_root: Path,
-    annotated_output_dir: Optional[Path] = None,
     cache_file_prefix_filter: Optional[str] = None,
     cache_run_id_filter: Optional[str] = None,
 ) -> dict:
@@ -3667,9 +3785,20 @@ def run_match_stage(
         compression=args.compression,
     )
 
+    posts = sorted(post_to_refs.keys())
+    tasks_total_static = 0
+    for post_id in posts:
+        images = post_images.get(post_id, [])
+        if images:
+            tasks_total_static += len(images)
+        else:
+            tasks_total_static += 1
+
     stats = {
         "recovered_running": recovered,
         "tasks_total": 0,
+        "tasks_total_static": tasks_total_static,
+        "tasks_discovered": 0,
         "tasks_skipped_done": 0,
         "tasks_processed": 0,
         "tasks_failed": 0,
@@ -3678,9 +3807,12 @@ def run_match_stage(
         "pairs_without_images": 0,
         "post_no_images_rows_emitted": 0,
         "decision_counts": defaultdict(int),
-        "annotated_images_enabled": bool(annotated_output_dir is not None),
-        "annotated_images_written": 0,
-        "annotated_images_failed": 0,
+        "match_parallel_mode": args.match_parallel_mode,
+        "bucket_prefetch_enabled": bool(args.match_bucket_prefetch),
+        "bucket_merge_min_images": int(args.match_bucket_merge_min_images),
+        "bucket_count_total": 0,
+        "bucket_groups_total": 0,
+        "bucket_groups_merged": 0,
     }
 
     start = time.time()
@@ -3704,44 +3836,6 @@ def run_match_stage(
         unloaded_reference_cache[reference_id] = unloaded
         return unloaded
 
-    def maybe_emit_annotated_image(
-        post_id: str,
-        image_id: str,
-        image_path: str,
-        image_status: str,
-        face_rows: Sequence[dict],
-        result_rows: Sequence[dict],
-    ) -> None:
-        if annotated_output_dir is None:
-            return
-
-        try:
-            success, _, error_message = write_annotated_match_image(
-                annotated_run_dir=annotated_output_dir,
-                base_dir=base_dir,
-                post_id=post_id,
-                image_id=image_id,
-                image_path=image_path,
-                image_status=image_status,
-                face_rows=face_rows,
-                result_rows=result_rows,
-            )
-        except Exception as exc:
-            success = False
-            error_message = str(exc)
-
-        if success:
-            stats["annotated_images_written"] += 1
-            return
-
-        stats["annotated_images_failed"] += 1
-        if stats["annotated_images_failed"] <= 3:
-            print(
-                f"[warn] failed to write annotated image for {post_id}::{image_id}: "
-                f"{error_message}"
-            )
-
-    posts = sorted(post_to_refs.keys())
     posts_by_bucket: Dict[int, List[str]] = defaultdict(list)
     for post_id in posts:
         posts_by_bucket[stable_post_bucket(post_id, args.cache_bucket_count)].append(post_id)
@@ -3750,241 +3844,588 @@ def run_match_stage(
     if args.match_workers > 1:
         match_pool = ThreadPoolExecutor(max_workers=args.match_workers)
 
-    try:
-        total_buckets = len(posts_by_bucket)
-        print(f"[DEBUG] Starting match stage: {total_buckets} buckets to process")
-        for bucket_idx, bucket in enumerate(sorted(posts_by_bucket.keys()), 1):
-            bucket_posts = sorted(posts_by_bucket[bucket])
-            print(f"[DEBUG] Processing bucket {bucket_idx}/{total_buckets} (bucket={bucket}): {len(bucket_posts)} posts")
-            cache_map = read_cache_bucket_rows(
+    bucket_prefetch_pool: Optional[ThreadPoolExecutor] = None
+    if args.match_bucket_prefetch:
+        bucket_prefetch_pool = ThreadPoolExecutor(max_workers=1)
+
+    def calc_post_task_count(post_id: str) -> int:
+        images = post_images.get(post_id, [])
+        return len(images) if images else 1
+
+    sorted_buckets = sorted(posts_by_bucket.keys())
+    bucket_items: List[Tuple[int, List[str], int]] = []
+    for bucket in sorted_buckets:
+        bucket_posts = sorted(posts_by_bucket[bucket])
+        image_task_count = sum(calc_post_task_count(post_id) for post_id in bucket_posts)
+        bucket_items.append((bucket, bucket_posts, image_task_count))
+
+    merge_min = int(args.match_bucket_merge_min_images)
+    bucket_groups: List[dict] = []
+    if merge_min <= 0:
+        for bucket, bucket_posts, image_task_count in bucket_items:
+            bucket_groups.append(
+                {
+                    "buckets": [bucket],
+                    "bucket_posts": {bucket: bucket_posts},
+                    "posts": list(bucket_posts),
+                    "image_tasks": image_task_count,
+                }
+            )
+    else:
+        current_buckets: List[int] = []
+        current_bucket_posts: Dict[int, List[str]] = {}
+        current_posts: List[str] = []
+        current_image_tasks = 0
+        for bucket, bucket_posts, image_task_count in bucket_items:
+            current_buckets.append(bucket)
+            current_bucket_posts[bucket] = bucket_posts
+            current_posts.extend(bucket_posts)
+            current_image_tasks += image_task_count
+            if current_image_tasks >= merge_min:
+                bucket_groups.append(
+                    {
+                        "buckets": list(current_buckets),
+                        "bucket_posts": dict(current_bucket_posts),
+                        "posts": sorted(current_posts),
+                        "image_tasks": current_image_tasks,
+                    }
+                )
+                current_buckets = []
+                current_bucket_posts = {}
+                current_posts = []
+                current_image_tasks = 0
+        if current_buckets:
+            bucket_groups.append(
+                {
+                    "buckets": list(current_buckets),
+                    "bucket_posts": dict(current_bucket_posts),
+                    "posts": sorted(current_posts),
+                    "image_tasks": current_image_tasks,
+                }
+            )
+
+    total_buckets = len(sorted_buckets)
+    merged_group_count = sum(1 for group in bucket_groups if len(group["buckets"]) > 1)
+    stats["match_parallel_mode"] = args.match_parallel_mode
+    stats["bucket_prefetch_enabled"] = bool(args.match_bucket_prefetch)
+    stats["bucket_merge_min_images"] = merge_min
+    stats["bucket_count_total"] = total_buckets
+    stats["bucket_groups_total"] = len(bucket_groups)
+    stats["bucket_groups_merged"] = merged_group_count
+
+    print(f"[DEBUG] Match parallel mode: {args.match_parallel_mode}")
+    print(
+        "[DEBUG] Bucket scheduling: "
+        f"buckets={total_buckets} groups={len(bucket_groups)} merged_groups={merged_group_count} "
+        f"prefetch={args.match_bucket_prefetch} merge_min_images={merge_min}"
+    )
+
+    def load_cache_group_map(group: dict) -> Dict[Tuple[str, str], dict]:
+        cache_map: Dict[Tuple[str, str], dict] = {}
+        bucket_posts_map: Dict[int, List[str]] = group["bucket_posts"]
+        for bucket in group["buckets"]:
+            bucket_posts = bucket_posts_map.get(bucket, [])
+            if not bucket_posts:
+                continue
+            bucket_map = read_cache_bucket_rows(
                 cache_root=cache_input_root,
                 bucket=bucket,
                 target_posts=set(bucket_posts),
                 file_prefix_filter=cache_file_prefix_filter,
                 expected_run_id=cache_run_id_filter,
             )
-            print(f"[DEBUG] Loaded {len(cache_map)} cache entries for bucket {bucket}")
+            if bucket_map:
+                cache_map.update(bucket_map)
+        return cache_map
 
-            for post_id in bucket_posts:
-                refs = post_to_refs[post_id]
-                images = post_images.get(post_id, [])
+    def process_no_images_task(post_id: str, refs: Sequence[str], post_bucket: int) -> None:
+        stats["pairs_without_images"] += len(refs)
+        task_key = f"{post_id}::POST_NO_IMAGES"
+        stats["tasks_total"] += 1
+        stats["tasks_discovered"] = stats["tasks_total"]
+        if not state.claim_task(stage, task_key, args.max_retries):
+            stats["tasks_skipped_done"] += 1
+            return
+        try:
+            if not args.emit_post_no_images_rows:
+                state.mark_done(stage, task_key)
+                stats["tasks_processed"] += 1
+                return
 
-                if not images:
-                    stats["pairs_without_images"] += len(refs)
-                    task_key = f"{post_id}::POST_NO_IMAGES"
-                    stats["tasks_total"] += 1
-                    if not state.claim_task(stage, task_key, args.max_retries):
-                        stats["tasks_skipped_done"] += 1
+            for ref_id in refs:
+                reference = get_reference_info(ref_id)
+                row = make_result_base_row(
+                    run_ctx=run_ctx,
+                    args=args,
+                    model_pack=model_pack,
+                    task_key=task_key,
+                    reference=reference,
+                    post_id=post_id,
+                    post_bucket=post_bucket,
+                    image_id=None,
+                    image_path=None,
+                    image_width=None,
+                    image_height=None,
+                    det_face_count=0,
+                )
+                row["decision"] = "POST_NO_IMAGES"
+                row["error_code"] = "POST_NO_IMAGES"
+                row["error_message"] = "no post image row found for post_id"
+                result_sink.write_row(row)
+                stats["rows_written"] += 1
+                stats["post_no_images_rows_emitted"] += 1
+                stats["decision_counts"][row["decision"]] += 1
+            state.mark_done(stage, task_key)
+            stats["tasks_processed"] += 1
+        except Exception as exc:
+            state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+            stats["tasks_failed"] += 1
+
+    def print_match_progress(group_idx: int, total_groups: int) -> None:
+        elapsed = time.time() - start
+        completed_tasks = (
+            stats["tasks_processed"]
+            + stats["tasks_skipped_done"]
+            + stats["tasks_failed"]
+        )
+        speed = completed_tasks / max(elapsed, 1e-6)
+        static_total = int(stats["tasks_total_static"])
+        discovered_total = int(stats["tasks_discovered"])
+        static_progress_pct = (
+            100.0 * completed_tasks / max(static_total, 1)
+            if static_total > 0
+            else 0.0
+        )
+        discovered_progress_pct = (
+            100.0 * completed_tasks / max(discovered_total, 1)
+            if discovered_total > 0
+            else 0.0
+        )
+        eta_seconds = (
+            max(static_total - completed_tasks, 0) / max(speed, 0.01)
+            if static_total > 0
+            else 0.0
+        )
+        eta_str = f"{eta_seconds/60:.1f}min" if eta_seconds < 3600 else f"{eta_seconds/3600:.1f}h"
+        print(
+            f"[match-progress] static={static_progress_pct:.1f}% "
+            f"({completed_tasks}/{static_total}) discovered={discovered_progress_pct:.1f}% "
+            f"({completed_tasks}/{discovered_total}) "
+            f"group={group_idx}/{total_groups} rows={stats['rows_written']} "
+            f"speed={speed:.2f} task/s ETA={eta_str} "
+            f"[done={stats['tasks_processed']} skipped={stats['tasks_skipped_done']} failed={stats['tasks_failed']}]"
+        )
+
+    def build_rows_for_image_task(item: dict) -> dict:
+        post_id = item["post_id"]
+        refs = item["refs"]
+        image_id = item["image_id"]
+        raw_image_path = item["raw_image_path"]
+        post_bucket = int(item["post_bucket"])
+        task_key = item["task_key"]
+        cache_item = item["cache_item"]
+
+        if is_http_url(raw_image_path):
+            resolved = raw_image_path
+        else:
+            resolved = str(resolve_path(raw_image_path, base_dir))
+
+        if cache_item is None:
+            cache_miss_rows: List[dict] = []
+            for ref_id in refs:
+                reference = get_reference_info(ref_id)
+                row = make_result_base_row(
+                    run_ctx=run_ctx,
+                    args=args,
+                    model_pack=model_pack,
+                    task_key=task_key,
+                    reference=reference,
+                    post_id=post_id,
+                    post_bucket=post_bucket,
+                    image_id=image_id,
+                    image_path=resolved,
+                    image_width=None,
+                    image_height=None,
+                    det_face_count=0,
+                )
+                row["decision"] = "CACHE_MISS"
+                row["error_code"] = "CACHE_MISS"
+                row["error_message"] = "cache row not found for image task"
+                cache_miss_rows.append(row)
+            return {
+                "task_key": task_key,
+                "post_id": post_id,
+                "image_id": image_id,
+                "image_path": resolved,
+                "image_status": "CACHE_MISS",
+                "face_rows": [],
+                "rows": cache_miss_rows,
+            }
+
+        event_row = cache_item.get("event")
+        face_rows = cache_item.get("faces") or []
+        image_status = "OK"
+        image_width = None
+        image_height = None
+        det_face_count = len(face_rows)
+        image_path = resolved
+        error_code = None
+        error_message = None
+
+        if event_row is not None:
+            image_status = str(event_row.get("image_status") or "OK")
+            image_width = event_row.get("image_width")
+            image_height = event_row.get("image_height")
+            det_face_count = int(event_row.get("det_face_count") or len(face_rows))
+            image_path = event_row.get("post_image_path") or resolved
+            error_code = event_row.get("error_code")
+            error_message = event_row.get("error_message")
+
+        if image_width is None or image_height is None:
+            image_shape = (0, 0)
+        else:
+            image_shape = (int(image_height), int(image_width))
+
+        def handle_reference(ref_id: str) -> List[dict]:
+            reference = get_reference_info(ref_id)
+            base_row = make_result_base_row(
+                run_ctx=run_ctx,
+                args=args,
+                model_pack=model_pack,
+                task_key=task_key,
+                reference=reference,
+                post_id=post_id,
+                post_bucket=post_bucket,
+                image_id=image_id,
+                image_path=image_path,
+                image_width=image_width,
+                image_height=image_height,
+                det_face_count=det_face_count,
+            )
+
+            if image_status == "IMAGE_READ_ERROR":
+                row = dict(base_row)
+                row["decision"] = "IMAGE_READ_ERROR"
+                row["error_code"] = error_code or "IMAGE_READ_ERROR"
+                row["error_message"] = error_message or "image read failed"
+                return [row]
+
+            if image_status == "NO_FACE":
+                row = dict(base_row)
+                row["decision"] = "NO_FACE"
+                return [row]
+
+            if image_status == "NO_EMBEDDING":
+                row = dict(base_row)
+                row["decision"] = "NO_EMBEDDING"
+                row["error_code"] = "NO_EMBEDDING"
+                row["error_message"] = "no valid post face embedding in cache"
+                return [row]
+
+            return compare_reference_with_cached_faces(
+                reference=reference,
+                cached_faces=face_rows,
+                image_shape=image_shape,
+                args=args,
+                base_row=base_row,
+            )
+
+        all_rows: List[dict] = []
+        for ref_id in refs:
+            all_rows.extend(handle_reference(ref_id))
+        return {
+            "task_key": task_key,
+            "post_id": post_id,
+            "image_id": image_id,
+            "image_path": image_path,
+            "image_status": image_status,
+            "face_rows": face_rows,
+            "rows": all_rows,
+        }
+
+    prefetched_future: Optional[Future] = None
+    images_completed_for_log = 0
+
+    try:
+        total_groups = len(bucket_groups)
+        for group_idx, group in enumerate(bucket_groups, 1):
+            group_buckets = group["buckets"]
+            group_posts = group["posts"]
+            group_label = (
+                str(group_buckets[0])
+                if len(group_buckets) == 1
+                else f"{group_buckets[0]}-{group_buckets[-1]}"
+            )
+            print(
+                f"[DEBUG] Processing bucket-group {group_idx}/{total_groups} "
+                f"(buckets={group_label}, posts={len(group_posts)}, image_tasks~{group['image_tasks']})"
+            )
+
+            if prefetched_future is not None:
+                cache_map = prefetched_future.result()
+                prefetched_future = None
+            else:
+                cache_map = load_cache_group_map(group)
+
+            if bucket_prefetch_pool is not None and group_idx < total_groups:
+                next_group = bucket_groups[group_idx]
+                prefetched_future = bucket_prefetch_pool.submit(load_cache_group_map, next_group)
+
+            print(
+                f"[DEBUG] Loaded {len(cache_map)} cache entries for bucket-group {group_idx}/{total_groups}"
+            )
+
+            if args.match_parallel_mode == "refs":
+                for post_id in group_posts:
+                    refs = post_to_refs[post_id]
+                    images = post_images.get(post_id, [])
+                    post_bucket = stable_post_bucket(post_id, args.cache_bucket_count)
+
+                    if not images:
+                        process_no_images_task(post_id=post_id, refs=refs, post_bucket=post_bucket)
                         continue
-                    try:
-                        if not args.emit_post_no_images_rows:
-                            state.mark_done(stage, task_key)
-                            stats["tasks_processed"] += 1
+
+                    for image_id, raw_image_path in images:
+                        task_key = f"{post_id}::{image_id}"
+                        stats["tasks_total"] += 1
+                        stats["tasks_discovered"] = stats["tasks_total"]
+                        if not state.claim_task(stage, task_key, args.max_retries):
+                            stats["tasks_skipped_done"] += 1
                             continue
 
-                        for ref_id in refs:
-                            reference = get_reference_info(ref_id)
-                            row = make_result_base_row(
-                                run_ctx=run_ctx,
-                                args=args,
-                                model_pack=model_pack,
-                                task_key=task_key,
-                                reference=reference,
-                                post_id=post_id,
-                                post_bucket=bucket,
-                                image_id=None,
-                                image_path=None,
-                                image_width=None,
-                                image_height=None,
-                                det_face_count=0,
-                            )
-                            row["decision"] = "POST_NO_IMAGES"
-                            row["error_code"] = "POST_NO_IMAGES"
-                            row["error_message"] = "no post image row found for post_id"
-                            result_sink.write_row(row)
-                            stats["rows_written"] += 1
-                            stats["post_no_images_rows_emitted"] += 1
-                            stats["decision_counts"][row["decision"]] += 1
-                        state.mark_done(stage, task_key)
-                        stats["tasks_processed"] += 1
-                    except Exception as exc:
-                        state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
-                        stats["tasks_failed"] += 1
-                    continue
+                        stats["images_processed"] += 1
+                        key = (post_id, image_id)
+                        cache_item = cache_map.get(key)
+                        if is_http_url(raw_image_path):
+                            resolved = raw_image_path
+                        else:
+                            resolved = str(resolve_path(raw_image_path, base_dir))
 
-                for image_id, raw_image_path in images:
-                    task_key = f"{post_id}::{image_id}"
-                    stats["tasks_total"] += 1
-                    if not state.claim_task(stage, task_key, args.max_retries):
-                        stats["tasks_skipped_done"] += 1
-                        continue
+                        try:
+                            if cache_item is None:
+                                cache_miss_rows: List[dict] = []
+                                for ref_id in refs:
+                                    reference = get_reference_info(ref_id)
+                                    row = make_result_base_row(
+                                        run_ctx=run_ctx,
+                                        args=args,
+                                        model_pack=model_pack,
+                                        task_key=task_key,
+                                        reference=reference,
+                                        post_id=post_id,
+                                        post_bucket=post_bucket,
+                                        image_id=image_id,
+                                        image_path=resolved,
+                                        image_width=None,
+                                        image_height=None,
+                                        det_face_count=0,
+                                    )
+                                    row["decision"] = "CACHE_MISS"
+                                    row["error_code"] = "CACHE_MISS"
+                                    row["error_message"] = "cache row not found for image task"
+                                    cache_miss_rows.append(row)
 
-                    stats["images_processed"] += 1
-                    key = (post_id, image_id)
-                    cache_item = cache_map.get(key)
-                    if is_http_url(raw_image_path):
-                        resolved = raw_image_path
-                    else:
-                        resolved = str(resolve_path(raw_image_path, base_dir))
+                                for row in cache_miss_rows:
+                                    result_sink.write_row(row)
+                                    stats["rows_written"] += 1
+                                    stats["decision_counts"][row["decision"]] += 1
 
-                    try:
-                        if cache_item is None:
-                            cache_miss_rows: List[dict] = []
-                            for ref_id in refs:
+                                state.mark_done(stage, task_key)
+                                stats["tasks_processed"] += 1
+                                continue
+
+                            event_row = cache_item.get("event")
+                            face_rows = cache_item.get("faces") or []
+                            image_status = "OK"
+                            image_width = None
+                            image_height = None
+                            det_face_count = len(face_rows)
+                            image_path = resolved
+                            error_code = None
+                            error_message = None
+
+                            if event_row is not None:
+                                image_status = str(event_row.get("image_status") or "OK")
+                                image_width = event_row.get("image_width")
+                                image_height = event_row.get("image_height")
+                                det_face_count = int(event_row.get("det_face_count") or len(face_rows))
+                                image_path = event_row.get("post_image_path") or resolved
+                                error_code = event_row.get("error_code")
+                                error_message = event_row.get("error_message")
+
+                            if image_width is None or image_height is None:
+                                image_shape = (0, 0)
+                            else:
+                                image_shape = (int(image_height), int(image_width))
+
+                            def handle_reference(ref_id: str) -> List[dict]:
                                 reference = get_reference_info(ref_id)
-                                row = make_result_base_row(
+                                base_row = make_result_base_row(
                                     run_ctx=run_ctx,
                                     args=args,
                                     model_pack=model_pack,
                                     task_key=task_key,
                                     reference=reference,
                                     post_id=post_id,
-                                    post_bucket=bucket,
+                                    post_bucket=post_bucket,
                                     image_id=image_id,
-                                    image_path=resolved,
-                                    image_width=None,
-                                    image_height=None,
-                                    det_face_count=0,
+                                    image_path=image_path,
+                                    image_width=image_width,
+                                    image_height=image_height,
+                                    det_face_count=det_face_count,
                                 )
-                                row["decision"] = "CACHE_MISS"
-                                row["error_code"] = "CACHE_MISS"
-                                row["error_message"] = "cache row not found for image task"
-                                cache_miss_rows.append(row)
 
-                            for row in cache_miss_rows:
+                                if image_status == "IMAGE_READ_ERROR":
+                                    row = dict(base_row)
+                                    row["decision"] = "IMAGE_READ_ERROR"
+                                    row["error_code"] = error_code or "IMAGE_READ_ERROR"
+                                    row["error_message"] = error_message or "image read failed"
+                                    return [row]
+
+                                if image_status == "NO_FACE":
+                                    row = dict(base_row)
+                                    row["decision"] = "NO_FACE"
+                                    return [row]
+
+                                if image_status == "NO_EMBEDDING":
+                                    row = dict(base_row)
+                                    row["decision"] = "NO_EMBEDDING"
+                                    row["error_code"] = "NO_EMBEDDING"
+                                    row["error_message"] = "no valid post face embedding in cache"
+                                    return [row]
+
+                                return compare_reference_with_cached_faces(
+                                    reference=reference,
+                                    cached_faces=face_rows,
+                                    image_shape=image_shape,
+                                    args=args,
+                                    base_row=base_row,
+                                )
+
+                            pool = match_pool
+                            should_use_async = (
+                                pool is not None
+                                and len(refs) > int(args.match_ref_async_threshold)
+                            )
+                            if not should_use_async:
+                                all_rows: List[dict] = []
+                                for ref_id in refs:
+                                    all_rows.extend(handle_reference(ref_id))
+                            else:
+                                if pool is None:
+                                    raise RuntimeError("match pool is unavailable")
+                                futures = [pool.submit(handle_reference, ref_id) for ref_id in refs]
+                                all_rows = []
+                                for future in futures:
+                                    all_rows.extend(future.result())
+
+                            for row in all_rows:
                                 result_sink.write_row(row)
                                 stats["rows_written"] += 1
-                                stats["decision_counts"][row["decision"]] += 1
-
-                            maybe_emit_annotated_image(
-                                post_id=post_id,
-                                image_id=image_id,
-                                image_path=resolved,
-                                image_status="CACHE_MISS",
-                                face_rows=[],
-                                result_rows=cache_miss_rows,
-                            )
+                                stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
 
                             state.mark_done(stage, task_key)
                             stats["tasks_processed"] += 1
+                        except Exception as exc:
+                            state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+                            stats["tasks_failed"] += 1
+
+                        if (
+                            args.log_every_images > 0
+                            and stats["images_processed"] % args.log_every_images == 0
+                        ):
+                            print_match_progress(group_idx=group_idx, total_groups=total_groups)
+            else:
+                claimed_items: List[dict] = []
+                for post_id in group_posts:
+                    refs = post_to_refs[post_id]
+                    images = post_images.get(post_id, [])
+                    post_bucket = stable_post_bucket(post_id, args.cache_bucket_count)
+
+                    if not images:
+                        process_no_images_task(post_id=post_id, refs=refs, post_bucket=post_bucket)
+                        continue
+
+                    for image_id, raw_image_path in images:
+                        task_key = f"{post_id}::{image_id}"
+                        stats["tasks_total"] += 1
+                        stats["tasks_discovered"] = stats["tasks_total"]
+                        if not state.claim_task(stage, task_key, args.max_retries):
+                            stats["tasks_skipped_done"] += 1
                             continue
 
-                        event_row = cache_item.get("event")
-                        face_rows = cache_item.get("faces") or []
-                        image_status = "OK"
-                        image_width = None
-                        image_height = None
-                        det_face_count = len(face_rows)
-                        image_path = resolved
-                        error_code = None
-                        error_message = None
-
-                        if event_row is not None:
-                            image_status = str(event_row.get("image_status") or "OK")
-                            image_width = event_row.get("image_width")
-                            image_height = event_row.get("image_height")
-                            det_face_count = int(event_row.get("det_face_count") or len(face_rows))
-                            image_path = event_row.get("post_image_path") or resolved
-                            error_code = event_row.get("error_code")
-                            error_message = event_row.get("error_message")
-
-                        if image_width is None or image_height is None:
-                            image_shape = (0, 0)
-                        else:
-                            image_shape = (int(image_height), int(image_width))
-
-                        def handle_reference(ref_id: str) -> List[dict]:
-                            reference = get_reference_info(ref_id)
-                            base_row = make_result_base_row(
-                                run_ctx=run_ctx,
-                                args=args,
-                                model_pack=model_pack,
-                                task_key=task_key,
-                                reference=reference,
-                                post_id=post_id,
-                                post_bucket=bucket,
-                                image_id=image_id,
-                                image_path=image_path,
-                                image_width=image_width,
-                                image_height=image_height,
-                                det_face_count=det_face_count,
-                            )
-
-                            if image_status == "IMAGE_READ_ERROR":
-                                row = dict(base_row)
-                                row["decision"] = "IMAGE_READ_ERROR"
-                                row["error_code"] = error_code or "IMAGE_READ_ERROR"
-                                row["error_message"] = error_message or "image read failed"
-                                return [row]
-
-                            if image_status == "NO_FACE":
-                                row = dict(base_row)
-                                row["decision"] = "NO_FACE"
-                                return [row]
-
-                            if image_status == "NO_EMBEDDING":
-                                row = dict(base_row)
-                                row["decision"] = "NO_EMBEDDING"
-                                row["error_code"] = "NO_EMBEDDING"
-                                row["error_message"] = "no valid post face embedding in cache"
-                                return [row]
-
-                            return compare_reference_with_cached_faces(
-                                reference=reference,
-                                cached_faces=face_rows,
-                                image_shape=image_shape,
-                                args=args,
-                                base_row=base_row,
-                            )
-
-                        if match_pool is None:
-                            all_rows: List[dict] = []
-                            for ref_id in refs:
-                                all_rows.extend(handle_reference(ref_id))
-                        else:
-                            futures = [match_pool.submit(handle_reference, ref_id) for ref_id in refs]
-                            all_rows = []
-                            for future in futures:
-                                all_rows.extend(future.result())
-
-                        for row in all_rows:
-                            result_sink.write_row(row)
-                            stats["rows_written"] += 1
-                            stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
-
-                        maybe_emit_annotated_image(
-                            post_id=post_id,
-                            image_id=image_id,
-                            image_path=image_path,
-                            image_status=image_status,
-                            face_rows=face_rows,
-                            result_rows=all_rows,
+                        stats["images_processed"] += 1
+                        claimed_items.append(
+                            {
+                                "task_key": task_key,
+                                "post_id": post_id,
+                                "post_bucket": post_bucket,
+                                "image_id": image_id,
+                                "raw_image_path": raw_image_path,
+                                "refs": refs,
+                                "cache_item": cache_map.get((post_id, image_id)),
+                            }
                         )
 
-                        state.mark_done(stage, task_key)
-                        stats["tasks_processed"] += 1
-                    except Exception as exc:
-                        state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
-                        stats["tasks_failed"] += 1
+                if not claimed_items:
+                    continue
 
-                    if (
-                        args.log_every_images > 0
-                        and stats["images_processed"] % args.log_every_images == 0
-                    ):
-                        elapsed = time.time() - start
-                        speed = stats["images_processed"] / max(elapsed, 1e-6)
-                        total_tasks = stats['tasks_total']
-                        current_tasks = stats['tasks_processed'] + stats['tasks_skipped_done']
-                        progress_pct = 100.0 * stats['images_processed'] / max(total_tasks, 1) if total_tasks > 0 else 0
-                        eta_seconds = (total_tasks - stats['images_processed']) / max(speed, 0.01) if total_tasks > 0 else 0
-                        eta_str = f"{eta_seconds/60:.1f}min" if eta_seconds < 3600 else f"{eta_seconds/3600:.1f}h"
-                        print(
-                            f"[match-progress] {progress_pct:.1f}% ({stats['images_processed']}/{total_tasks}) "
-                            f"bucket={bucket_idx}/{total_buckets} rows={stats['rows_written']} "
-                            f"speed={speed:.2f} img/s ETA={eta_str} "
-                            f"[done={stats['tasks_processed']} skipped={stats['tasks_skipped_done']} failed={stats['tasks_failed']}]"
-                        )
+                if match_pool is None:
+                    for item in claimed_items:
+                        task_key = item["task_key"]
+                        try:
+                            payload = build_rows_for_image_task(item)
+                            rows = payload["rows"]
+                            for row in rows:
+                                result_sink.write_row(row)
+                                stats["rows_written"] += 1
+                                stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
+                            state.mark_done(stage, task_key)
+                            stats["tasks_processed"] += 1
+                        except Exception as exc:
+                            state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+                            stats["tasks_failed"] += 1
+
+                        images_completed_for_log += 1
+                        if (
+                            args.log_every_images > 0
+                            and images_completed_for_log % args.log_every_images == 0
+                        ):
+                            print_match_progress(group_idx=group_idx, total_groups=total_groups)
+                else:
+                    futures_to_item: Dict[Future, dict] = {
+                        match_pool.submit(build_rows_for_image_task, item): item for item in claimed_items
+                    }
+                    for future in as_completed(futures_to_item):
+                        item = futures_to_item[future]
+                        task_key = item["task_key"]
+                        try:
+                            payload = future.result()
+                            rows = payload["rows"]
+                            for row in rows:
+                                result_sink.write_row(row)
+                                stats["rows_written"] += 1
+                                stats["decision_counts"][str(row.get("decision") or "UNKNOWN")] += 1
+                            state.mark_done(stage, task_key)
+                            stats["tasks_processed"] += 1
+                        except Exception as exc:
+                            state.mark_failed(stage, task_key, "MATCH_TASK_ERROR", str(exc))
+                            stats["tasks_failed"] += 1
+
+                        images_completed_for_log += 1
+                        if (
+                            args.log_every_images > 0
+                            and images_completed_for_log % args.log_every_images == 0
+                        ):
+                            print_match_progress(group_idx=group_idx, total_groups=total_groups)
     finally:
+        if prefetched_future is not None:
+            try:
+                prefetched_future.result(timeout=1)
+            except Exception:
+                pass
+        if bucket_prefetch_pool is not None:
+            bucket_prefetch_pool.shutdown(wait=True)
         if match_pool is not None:
             match_pool.shutdown(wait=True)
         result_sink.close()
@@ -3993,6 +4434,276 @@ def run_match_stage(
     stats["elapsed_seconds"] = elapsed
     stats["images_per_second"] = stats["images_processed"] / max(elapsed, 1e-6)
     stats["decision_counts"] = dict(stats["decision_counts"])
+    stats["task_state_counts"] = state.stage_counts(stage)
+    return stats
+
+# -----------------------------------------------------------------------------
+# 标注阶段
+# -----------------------------------------------------------------------------
+
+def infer_annotation_image_status(
+    result_rows: Sequence[dict],
+    cache_event_row: Optional[dict],
+) -> str:
+    if cache_event_row is not None:
+        status = clean_optional_text(str(cache_event_row.get("image_status") or ""))
+        if status:
+            return status
+
+    priority = [
+        "CACHE_MISS",
+        "IMAGE_READ_ERROR",
+        "NO_FACE",
+        "NO_EMBEDDING",
+        "REFERENCE_INVALID",
+        "POST_NO_IMAGES",
+    ]
+    decision_set = {str(row.get("decision") or "") for row in result_rows}
+    for decision in priority:
+        if decision in decision_set:
+            return decision
+    return "OK"
+
+def collect_annotation_tasks_from_results(
+    result_root: Path,
+    sample_rate: float,
+    file_prefix_filter: Optional[str],
+    expected_run_id: Optional[str],
+) -> Tuple[Dict[str, dict], dict]:
+    tasks: Dict[str, dict] = {}
+    sampling_cache: Dict[str, bool] = {}
+    stats: Dict[str, Any] = {
+        "result_files_scanned": 0,
+        "result_rows_scanned": 0,
+        "result_rows_matched_run": 0,
+        "tasks_eligible": 0,
+        "tasks_sampled": 0,
+        "tasks_skipped_by_sample": 0,
+    }
+
+    parquet_files = sorted(
+        result_root.glob("*.parquet"),
+        key=lambda path: path.as_posix(),
+    )
+    if file_prefix_filter:
+        parquet_files = [
+            path for path in parquet_files if path.name.startswith(file_prefix_filter)
+        ]
+
+    columns = [
+        "run_id",
+        "task_key",
+        "post_id",
+        "post_bucket",
+        "post_image_id",
+        "post_image_path",
+        "selected_face_index",
+        "decision",
+        "similarity",
+        "reference_id",
+        "error_code",
+        "error_message",
+    ]
+
+    for parquet_file in parquet_files:
+        stats["result_files_scanned"] += 1
+        file_reader = pq.ParquetFile(str(parquet_file))
+        for batch in file_reader.iter_batches(batch_size=4096, columns=columns):
+            for row in batch.to_pylist():
+                stats["result_rows_scanned"] += 1
+                if expected_run_id is not None and str(row.get("run_id") or "") != expected_run_id:
+                    continue
+                stats["result_rows_matched_run"] += 1
+
+                task_key = clean_optional_text(str(row.get("task_key") or ""))
+                post_id = clean_optional_text(str(row.get("post_id") or ""))
+                image_id = clean_optional_text(str(row.get("post_image_id") or ""))
+                if task_key is None or post_id is None or image_id is None:
+                    continue
+
+                sampled = sampling_cache.get(task_key)
+                if sampled is None:
+                    sampled = stable_sample_by_key(task_key, sample_rate)
+                    sampling_cache[task_key] = sampled
+                    stats["tasks_eligible"] += 1
+                    if sampled:
+                        stats["tasks_sampled"] += 1
+                    else:
+                        stats["tasks_skipped_by_sample"] += 1
+
+                if not sampled:
+                    continue
+
+                payload = tasks.get(task_key)
+                if payload is None:
+                    payload = {
+                        "task_key": task_key,
+                        "post_id": post_id,
+                        "post_bucket": int(row.get("post_bucket") or 0),
+                        "image_id": image_id,
+                        "image_path": str(row.get("post_image_path") or ""),
+                        "rows": [],
+                    }
+                    tasks[task_key] = payload
+                payload["rows"].append(row)
+
+    return tasks, stats
+
+def run_annotation_stage(
+    args: argparse.Namespace,
+    run_ctx: RunContext,
+    state: SQLiteStateStore,
+    base_dir: Path,
+    annotated_output_dir: Path,
+    cache_input_root: Path,
+    result_file_prefix_filter: Optional[str],
+    result_run_id_filter: Optional[str],
+    cache_file_prefix_filter: Optional[str],
+    cache_run_id_filter: Optional[str],
+) -> dict:
+    stage = "annotate"
+    recovered = state.recover_stale_running(stage, args.stale_running_seconds)
+    start = time.time()
+
+    stats: Dict[str, Any] = {
+        "recovered_running": recovered,
+        "tasks_total": 0,
+        "tasks_skipped_done": 0,
+        "tasks_processed": 0,
+        "tasks_failed": 0,
+        "cache_hits": 0,
+        "cache_misses": 0,
+        "annotated_images_written": 0,
+        "annotated_images_failed": 0,
+    }
+
+    result_root = Path(run_ctx.result_run_dir)
+    collected_tasks, collect_stats = collect_annotation_tasks_from_results(
+        result_root=result_root,
+        sample_rate=args.annotated_sample_rate,
+        file_prefix_filter=result_file_prefix_filter,
+        expected_run_id=result_run_id_filter,
+    )
+    stats.update(collect_stats)
+
+    if not collected_tasks:
+        elapsed = time.time() - start
+        stats["elapsed_seconds"] = elapsed
+        stats["images_per_second"] = 0.0
+        stats["task_state_counts"] = state.stage_counts(stage)
+        return stats
+
+    tasks_by_bucket: Dict[int, List[dict]] = defaultdict(list)
+    posts_by_bucket: Dict[int, set] = defaultdict(set)
+    for payload in collected_tasks.values():
+        bucket = int(payload.get("post_bucket") or 0)
+        tasks_by_bucket[bucket].append(payload)
+        posts_by_bucket[bucket].add(str(payload["post_id"]))
+
+    stats["tasks_total"] = len(collected_tasks)
+    warned_failures = 0
+
+    for bucket in sorted(tasks_by_bucket.keys()):
+        cache_map = read_cache_bucket_rows(
+            cache_root=cache_input_root,
+            bucket=bucket,
+            target_posts=posts_by_bucket.get(bucket, set()),
+            file_prefix_filter=cache_file_prefix_filter,
+            expected_run_id=cache_run_id_filter,
+        )
+
+        for payload in sorted(tasks_by_bucket[bucket], key=lambda item: str(item["task_key"])):
+            task_key = str(payload["task_key"])
+            if not state.claim_task(stage, task_key, args.max_retries):
+                stats["tasks_skipped_done"] += 1
+                continue
+
+            try:
+                post_id = str(payload["post_id"])
+                image_id = str(payload["image_id"])
+                result_rows = payload["rows"]
+
+                cache_item = cache_map.get((post_id, image_id))
+                event_row = cache_item.get("event") if cache_item is not None else None
+                face_rows_raw = cache_item.get("faces") if cache_item is not None else []
+                face_rows = face_rows_raw if isinstance(face_rows_raw, list) else []
+
+                image_path = str(payload.get("image_path") or "")
+                if event_row is not None:
+                    event_path = clean_optional_text(str(event_row.get("post_image_path") or ""))
+                    if event_path:
+                        image_path = event_path
+
+                image_status = infer_annotation_image_status(
+                    result_rows=result_rows,
+                    cache_event_row=event_row,
+                )
+
+                if cache_item is None:
+                    stats["cache_misses"] += 1
+                else:
+                    stats["cache_hits"] += 1
+
+                if not image_path:
+                    raise ValueError("missing post_image_path for annotation task")
+
+                success, _, error_message = write_annotated_match_image(
+                    annotated_run_dir=annotated_output_dir,
+                    base_dir=base_dir,
+                    post_id=post_id,
+                    image_id=image_id,
+                    image_path=image_path,
+                    image_status=image_status,
+                    face_rows=face_rows,
+                    result_rows=result_rows,
+                )
+                if success:
+                    stats["annotated_images_written"] += 1
+                    state.mark_done(stage, task_key)
+                    stats["tasks_processed"] += 1
+                else:
+                    state.mark_failed(
+                        stage,
+                        task_key,
+                        "ANNOTATE_WRITE_ERROR",
+                        str(error_message or "annotation write failed"),
+                    )
+                    stats["annotated_images_failed"] += 1
+                    stats["tasks_failed"] += 1
+                    if warned_failures < 3:
+                        warned_failures += 1
+                        print(
+                            f"[warn] failed to write annotated image for {post_id}::{image_id}: "
+                            f"{error_message}"
+                        )
+            except Exception as exc:
+                state.mark_failed(stage, task_key, "ANNOTATE_TASK_ERROR", str(exc))
+                stats["annotated_images_failed"] += 1
+                stats["tasks_failed"] += 1
+                if warned_failures < 3:
+                    warned_failures += 1
+                    print(
+                        f"[warn] annotate task failed for {payload.get('post_id')}::"
+                        f"{payload.get('image_id')}: {exc}"
+                    )
+
+            completed = (
+                stats["tasks_processed"]
+                + stats["tasks_skipped_done"]
+                + stats["tasks_failed"]
+            )
+            if args.log_every_images > 0 and completed % args.log_every_images == 0:
+                elapsed = time.time() - start
+                speed = completed / max(elapsed, 1e-6)
+                print(
+                    f"[annotate-progress] {completed}/{stats['tasks_total']} "
+                    f"written={stats['annotated_images_written']} "
+                    f"failed={stats['annotated_images_failed']} speed={speed:.2f} task/s"
+                )
+
+    elapsed = time.time() - start
+    stats["elapsed_seconds"] = elapsed
+    stats["images_per_second"] = stats["annotated_images_written"] / max(elapsed, 1e-6)
     stats["task_state_counts"] = state.stage_counts(stage)
     return stats
 
@@ -4083,16 +4794,40 @@ def compute_stage_keys(
         "cache_bucket_count": args.cache_bucket_count,
         "cache_image_base_url": args.cache_image_base_url,
         "cache_image_extension": args.cache_image_extension,
+        "prefetch_workers": args.prefetch_workers,
+        "prefetch_inflight": args.prefetch_inflight,
+        "cache_workers_per_gpu": args.cache_workers_per_gpu,
+        "cache_prefetch_autoscale": args.cache_prefetch_autoscale,
+        "prefetch_consume_mode": args.prefetch_consume_mode,
     }
+    cache_stage_key = stable_hash(payload_cache)
+    cache_input_root_for_match = (
+        str(resolve_path(args.cache_input_root, base_dir))
+        if args.cache_input_root
+        else "__run_context_cache_root__"
+    )
     payload_match = {
         "input_key": input_key,
+        "cache_stage_key": cache_stage_key,
+        "cache_input_root": cache_input_root_for_match,
         "reference_scope": args.reference_scope,
         "reference_agg": args.reference_agg,
         "match_threshold": args.match_threshold,
         "suspect_threshold": args.suspect_threshold,
         "emit_all_faces": args.emit_all_faces,
         "emit_post_no_images_rows": args.emit_post_no_images_rows,
+        "match_ref_async_threshold": args.match_ref_async_threshold,
+        "match_parallel_mode": args.match_parallel_mode,
+        "match_bucket_prefetch": args.match_bucket_prefetch,
+        "match_bucket_merge_min_images": args.match_bucket_merge_min_images,
+        "cache_bucket_count": args.cache_bucket_count,
+    }
+    match_stage_key = stable_hash(payload_match)
+    payload_annotate = {
+        "input_key": input_key,
+        "match_stage_key": match_stage_key,
         "emit_annotated_images": args.emit_annotated_images,
+        "annotated_sample_rate": args.annotated_sample_rate,
         "annotated_image_root": str(resolve_path(args.annotated_image_root, base_dir))
         if args.emit_annotated_images and args.annotated_image_root
         else None,
@@ -4100,8 +4835,9 @@ def compute_stage_keys(
     }
     return {
         "ref_embed": stable_hash(payload_ref),
-        "cache": stable_hash(payload_cache),
-        "match": stable_hash(payload_match),
+        "cache": cache_stage_key,
+        "match": match_stage_key,
+        "annotate": stable_hash(payload_annotate),
     }
 
 def init_or_resume_run_context(
@@ -4147,23 +4883,25 @@ def prepare_stage_resume(
     state: SQLiteStateStore,
     stage: str,
     stage_key: str,
-) -> None:
+) -> bool:
     meta_key = f"stage_key:{stage}"
     existing_stage_key = state.get_meta(meta_key)
 
     if existing_stage_key is None:
         existing_rows = state.stage_total(stage)
+        stage_reset = False
         if args.resume and existing_rows > 0:
             removed = state.reset_stage(stage)
+            stage_reset = True
             print(
                 f"[warn] stage '{stage}' has legacy task rows without stage_key; "
                 f"reset {removed} rows"
             )
         state.set_meta(meta_key, stage_key)
-        return
+        return stage_reset
 
     if existing_stage_key == stage_key:
-        return
+        return False
 
     if args.resume and args.strict_stage_key:
         raise ValueError(
@@ -4176,6 +4914,24 @@ def prepare_stage_resume(
     print(
         f"[warn] stage '{stage}' key changed; reset {removed} task rows to ensure correctness"
     )
+    return True
+
+def cleanup_run_stage_files(output_dir: Path, file_prefix: str) -> int:
+    removed = 0
+    output_dir.mkdir(parents=True, exist_ok=True)
+    patterns = [f"{file_prefix}*.parquet", f"{file_prefix}*.parquet.tmp"]
+    for pattern in patterns:
+        for path in sorted(output_dir.glob(pattern), key=lambda item: item.as_posix()):
+            if not path.is_file():
+                continue
+            try:
+                path.unlink()
+                removed += 1
+            except OSError as exc:
+                print(f"[warn] failed to remove stale file {path}: {exc}")
+    if removed > 0:
+        print(f"[warn] removed {removed} stale files for prefix '{file_prefix}' in {output_dir}")
+    return removed
 
 def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
     if not args.output_parquet:
@@ -4282,6 +5038,9 @@ def validate_args(args: argparse.Namespace) -> None:
     if args.emit_annotated_images and not args.annotated_image_root:
         raise ValueError("annotated-image-root is required when emit-annotated-images is enabled")
 
+    if args.annotated_sample_rate < 0 or args.annotated_sample_rate > 1:
+        raise ValueError("annotated-sample-rate must be within [0, 1]")
+
     if not args.state_db:
         raise ValueError("state-db is required")
 
@@ -4302,6 +5061,9 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if args.prefetch_inflight <= 0:
         raise ValueError("prefetch-inflight must be > 0")
+
+    if args.cache_workers_per_gpu < 1:
+        raise ValueError("cache-workers-per-gpu must be >= 1")
 
     if not args.cache_image_extension:
         raise ValueError("cache-image-extension must not be empty")
@@ -4326,6 +5088,12 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if args.match_workers <= 0:
         raise ValueError("match-workers must be > 0")
+
+    if args.match_ref_async_threshold < 0:
+        raise ValueError("match-ref-async-threshold must be >= 0")
+
+    if args.match_bucket_merge_min_images < 0:
+        raise ValueError("match-bucket-merge-min-images must be >= 0")
 
     if args.gpu_result_queue_size <= 0:
         raise ValueError("gpu-result-queue-size must be > 0")
@@ -4428,6 +5196,12 @@ def parse_args() -> argparse.Namespace:
         default=cfg_output["emit_annotated_images"],
         help="Write annotated match images to annotated-image-root",
     )
+    parser.add_argument(
+        "--annotated-sample-rate",
+        type=float,
+        default=cfg_output["annotated_sample_rate"],
+        help="Sampling rate for annotated images (0~1, stable by task_key)",
+    )
     parser.add_argument("--annotated-image-root", default=cfg_output["annotated_image_root"])
     parser.add_argument("--reference-cache-root", default=cfg_output["reference_cache_root"])
     parser.add_argument("--cache-input-root", default=cfg_output["cache_input_root"])
@@ -4475,6 +5249,24 @@ def parse_args() -> argparse.Namespace:
         default=cfg_io["prefetch_inflight"],
         help="Cache image prefetch inflight window per GPU worker",
     )
+    parser.add_argument(
+        "--cache-workers-per-gpu",
+        type=int,
+        default=cfg_io["cache_workers_per_gpu"],
+        help="Number of cache workers spawned per usable GPU",
+    )
+    parser.add_argument(
+        "--cache-prefetch-autoscale",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_io["cache_prefetch_autoscale"],
+        help="Autoscale prefetch workers/inflight by cache-workers-per-gpu",
+    )
+    parser.add_argument(
+        "--prefetch-consume-mode",
+        choices=["fifo", "as-completed"],
+        default=cfg_io["prefetch_consume_mode"],
+        help="How prefetched results are consumed",
+    )
     parser.add_argument("--cache-image-base-url", default=cfg_io["cache_image_base_url"])
     parser.add_argument(
         "--cache-image-extension",
@@ -4497,6 +5289,30 @@ def parse_args() -> argparse.Namespace:
         default=cfg_io["cache_http_backoff"],
     )
     parser.add_argument("--match-workers", type=int, default=cfg_io["match_workers"])
+    parser.add_argument(
+        "--match-ref-async-threshold",
+        type=int,
+        default=cfg_io["match_ref_async_threshold"],
+        help="Use async ref matching only when ref count exceeds threshold",
+    )
+    parser.add_argument(
+        "--match-parallel-mode",
+        choices=["refs", "tasks"],
+        default=cfg_io["match_parallel_mode"],
+        help="Parallel strategy for match stage: refs or tasks",
+    )
+    parser.add_argument(
+        "--match-bucket-prefetch",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_io["match_bucket_prefetch"],
+        help="Prefetch next bucket-group cache map while processing current group",
+    )
+    parser.add_argument(
+        "--match-bucket-merge-min-images",
+        type=int,
+        default=cfg_io["match_bucket_merge_min_images"],
+        help="Merge adjacent buckets until image tasks reach this threshold (0 disables)",
+    )
     parser.add_argument("--gpu-device-ids", default=cfg_io["gpu_device_ids"])
     parser.add_argument(
         "--gpu-task-split",
@@ -4613,6 +5429,7 @@ def build_meta(
             "emit_all_faces": args.emit_all_faces,
             "emit_post_no_images_rows": args.emit_post_no_images_rows,
             "emit_annotated_images": args.emit_annotated_images,
+            "annotated_sample_rate": args.annotated_sample_rate,
             "annotated_image_root": args.annotated_image_root,
             "resume": args.resume,
             "strict_stage_key": args.strict_stage_key,
@@ -4623,12 +5440,28 @@ def build_meta(
             "cache_bucket_count": args.cache_bucket_count,
             "prefetch_workers": args.prefetch_workers,
             "prefetch_inflight": args.prefetch_inflight,
+            "cache_workers_per_gpu": args.cache_workers_per_gpu,
+            "cache_workers_per_gpu_effective": (stats.get("cache") or {}).get(
+                "cache_workers_per_gpu_effective"
+            ),
+            "cache_prefetch_autoscale": args.cache_prefetch_autoscale,
+            "prefetch_consume_mode": args.prefetch_consume_mode,
             "cache_image_base_url": args.cache_image_base_url,
             "cache_image_extension": args.cache_image_extension,
             "cache_http_timeout": args.cache_http_timeout,
             "cache_http_retries": args.cache_http_retries,
             "cache_http_backoff": args.cache_http_backoff,
             "match_workers": args.match_workers,
+            "match_ref_async_threshold": args.match_ref_async_threshold,
+            "match_parallel_mode": args.match_parallel_mode,
+            "match_bucket_prefetch": args.match_bucket_prefetch,
+            "match_bucket_merge_min_images": args.match_bucket_merge_min_images,
+            "cache_prefetch_workers_effective": (stats.get("cache") or {}).get(
+                "prefetch_workers_effective_per_worker"
+            ),
+            "cache_prefetch_inflight_effective": (stats.get("cache") or {}).get(
+                "prefetch_inflight_effective_per_worker"
+            ),
             "gpu_device_ids": args.gpu_device_ids_list,
             "gpu_task_split": args.gpu_task_split,
             "gpu_result_queue_size": args.gpu_result_queue_size,
@@ -4823,6 +5656,11 @@ def main() -> None:
         annotated_root = resolve_path(args.annotated_image_root, base_dir)
         annotated_run_dir = annotated_root
         annotated_run_dir.mkdir(parents=True, exist_ok=True)
+        if args.annotated_sample_rate <= 0.0:
+            print(
+                "[warn] emit-annotated-images is enabled but annotated-sample-rate <= 0; "
+                "no annotated images will be written"
+            )
         if args.run_mode == "cache-post-faces":
             print(
                 "[warn] emit-annotated-images is enabled but run-mode=cache-post-faces "
@@ -4840,6 +5678,10 @@ def main() -> None:
     print(f"Run date: {run_ctx.run_date}")
     print(f"Result output: {run_ctx.result_run_dir}")
     print(f"Cache output: {run_ctx.cache_run_dir}")
+    print(
+        "Annotated images: "
+        f"enabled={args.emit_annotated_images} sample_rate={args.annotated_sample_rate}"
+    )
     if annotated_run_dir is not None:
         print(f"Annotated output: {annotated_run_dir}")
     if args.references_manifest_parquet:
@@ -4896,7 +5738,16 @@ def main() -> None:
         print("Cache image source: task image_path (local path or URL)")
     print(
         "Cache prefetch (per worker): "
-        f"workers={args.prefetch_workers} inflight={args.prefetch_inflight}"
+        f"workers={args.prefetch_workers} inflight={args.prefetch_inflight} "
+        f"consume_mode={args.prefetch_consume_mode} "
+        f"workers_per_gpu={args.cache_workers_per_gpu} autoscale={args.cache_prefetch_autoscale}"
+    )
+    print(f"Match ref async threshold: {args.match_ref_async_threshold}")
+    print(
+        "Match parallel mode: "
+        f"{args.match_parallel_mode} "
+        f"(bucket_prefetch={args.match_bucket_prefetch}, "
+        f"bucket_merge_min_images={args.match_bucket_merge_min_images})"
     )
     if args.cache_image_base_url:
         print(
@@ -5019,7 +5870,12 @@ def main() -> None:
         "ref_embed": reference_embed_stats,
         "cache": None,
         "match": None,
+        "annotate": None,
     }
+
+    cache_input_root_for_match: Optional[Path] = None
+    cache_file_prefix_filter_for_match: Optional[str] = None
+    cache_run_id_filter_for_match: Optional[str] = None
 
     try:
         if args.run_mode in {"full", "cache-post-faces"}:
@@ -5049,7 +5905,7 @@ def main() -> None:
             print(f"[DEBUG] Cache stage stats: {cache_stats['task_state_counts']}")
 
         if args.run_mode in {"full", "match-from-cache"}:
-            prepare_stage_resume(
+            match_stage_reset = prepare_stage_resume(
                 args=args,
                 state=state,
                 stage="match",
@@ -5083,6 +5939,16 @@ def main() -> None:
                     "Run cache-post-faces first or set --cache-input-root"
                 )
 
+            if match_stage_reset:
+                cleanup_run_stage_files(
+                    output_dir=Path(run_ctx.result_run_dir),
+                    file_prefix=f"match_{run_ctx.run_label}",
+                )
+
+            cache_input_root_for_match = cache_input_root
+            cache_file_prefix_filter_for_match = cache_file_prefix_filter
+            cache_run_id_filter_for_match = cache_run_id_filter
+
             match_stats = run_match_stage(
                 args=args,
                 run_ctx=run_ctx,
@@ -5094,7 +5960,6 @@ def main() -> None:
                 post_to_refs=post_to_refs,
                 post_images=post_images,
                 cache_input_root=cache_input_root,
-                annotated_output_dir=annotated_run_dir,
                 cache_file_prefix_filter=cache_file_prefix_filter,
                 cache_run_id_filter=cache_run_id_filter,
             )
@@ -5105,13 +5970,61 @@ def main() -> None:
                 f"speed={match_stats['images_per_second']:.2f} img/s"
             )
             print(f"Decision counts: {match_stats['decision_counts']}")
-            if match_stats.get("annotated_images_enabled"):
-                print(
-                    "Annotated images: "
-                    f"written={match_stats.get('annotated_images_written', 0)} "
-                    f"failed={match_stats.get('annotated_images_failed', 0)}"
-                )
             print(f"[DEBUG] Match stage stats: {match_stats['task_state_counts']}")
+
+            if annotated_run_dir is not None:
+                if args.annotated_sample_rate <= 0.0:
+                    print(
+                        "[DEBUG] annotate stage skipped: annotated-sample-rate <= 0"
+                    )
+                    stats["annotate"] = {
+                        "recovered_running": 0,
+                        "tasks_total": 0,
+                        "tasks_eligible": 0,
+                        "tasks_sampled": 0,
+                        "tasks_skipped_by_sample": 0,
+                        "tasks_skipped_done": 0,
+                        "tasks_processed": 0,
+                        "tasks_failed": 0,
+                        "cache_hits": 0,
+                        "cache_misses": 0,
+                        "annotated_images_written": 0,
+                        "annotated_images_failed": 0,
+                        "elapsed_seconds": 0.0,
+                        "images_per_second": 0.0,
+                        "task_state_counts": state.stage_counts("annotate"),
+                    }
+                else:
+                    prepare_stage_resume(
+                        args=args,
+                        state=state,
+                        stage="annotate",
+                        stage_key=stage_keys["annotate"],
+                    )
+                    print("-" * 80)
+                    print("Stage: annotate")
+                    annotation_stats = run_annotation_stage(
+                        args=args,
+                        run_ctx=run_ctx,
+                        state=state,
+                        base_dir=base_dir,
+                        annotated_output_dir=annotated_run_dir,
+                        cache_input_root=cache_input_root_for_match,
+                        result_file_prefix_filter=f"match_{run_ctx.run_label}",
+                        result_run_id_filter=run_ctx.run_id,
+                        cache_file_prefix_filter=cache_file_prefix_filter_for_match,
+                        cache_run_id_filter=cache_run_id_filter_for_match,
+                    )
+                    stats["annotate"] = annotation_stats
+                    print(
+                        "annotate done: "
+                        f"eligible={annotation_stats.get('tasks_eligible', 0)} "
+                        f"sampled={annotation_stats.get('tasks_sampled', 0)} "
+                        f"written={annotation_stats.get('annotated_images_written', 0)} "
+                        f"failed={annotation_stats.get('annotated_images_failed', 0)} "
+                        f"speed={annotation_stats.get('images_per_second', 0.0):.2f} img/s"
+                    )
+                    print(f"[DEBUG] Annotate stage stats: {annotation_stats['task_state_counts']}")
     finally:
         state.close()
 
