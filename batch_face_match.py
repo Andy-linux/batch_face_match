@@ -132,7 +132,7 @@ CONFIG = {
         # - all-pairs：处理 pairs 中全部关联参考图
         "reference_scope": "active-posts",
         # 从 pairs.csv 载入 post_id 的上限；0 表示不限制（用于小流量试跑）
-        "max_posts": 100000,
+        "max_posts": 1000,
         # pairs 中 reference_id 不在 references 输入里的处理策略：skip | error
         "missing_ref_policy": "skip",
         # pairs 中 post_id 没有可用 post 图的处理策略：skip | emit | error
@@ -140,35 +140,35 @@ CONFIG = {
         # 是否启用参考图 embedding 缓存（推荐开启）
         "reference_cache_enabled": True,
         # 运行状态数据库（用于 resume、任务状态与阶段状态）
-        "state_db": "output/runtime_state.sqlite3",
+        "state_db": "/mnt/cache/output/runtime_state.sqlite3",
         # 单任务最大重试次数
         "max_retries": 3,
         # 任务占位超时时间（秒）；超过后可被重新抢占处理
-        "stale_running_seconds": 600,
+        "stale_running_seconds": 1800,
         # 每处理多少图片打印一次进度
-        "log_every_images": 1000,
+        "log_every_images": 5000,
     },
     "output": {
         # 匹配结果输出根目录（结果 parquet 分片写入该目录）
-        "result_root": "output/match_results",
+        "result_root": "/mnt/cache/output/match_results",
         # cache-post-faces 阶段输出根目录
-        "cache_root": "output/post_face_cache",
+        "cache_root": "/mnt/cache/output/post_face_cache",
         # cache 检测汇总输出目录（扁平 parquet，便于直接消费）
-        "cache_detection_summary_root": "output/cache_detection_summary",
+        "cache_detection_summary_root": "/mnt/cache/output/cache_detection_summary",
         # 是否输出 cache 检测汇总（单独汇总 image/face 检测结果）
         "emit_cache_detection_summary": True,
         # 标注图输出根目录
-        "annotated_image_root": "output/match_annotated_images",
+        "annotated_image_root": "/mnt/cache/output/match_annotated_images",
         # 是否输出标注图（仅匹配阶段有效）
         "emit_annotated_images": False,
         # 标注图采样率（0~1，按 task_key 稳定采样；1 表示全量输出）
         "annotated_sample_rate": 0.0,
         # 参考图 embedding 缓存目录
-        "reference_cache_root": "output/reference_embedding_cache",
+        "reference_cache_root": "/mnt/cache/output/reference_embedding_cache",
         # match-from-cache 输入目录；为空时默认读取当前 run 的 cache 目录
         "cache_input_root": None,
         # 运行元信息输出路径（包含配置快照、统计和路径）
-        "meta_json": "output/match_run_meta.json",
+        "meta_json": "/mnt/cache/output/match_run_meta.json",
         # parquet 压缩算法
         "compression": "zstd",
         # 结果写入缓冲区触发落盘行数
@@ -180,23 +180,23 @@ CONFIG = {
         # 结果 parquet row group 大小
         "row_group_size": 16000,
         # cache 分片写入缓冲区触发落盘行数
-        "cache_flush_rows": 2000,
+        "cache_flush_rows": 50000,
         # 单 cache 分片最大行数
-        "cache_max_rows_per_file": 80000,
+        "cache_max_rows_per_file": 500000,
         # 单 cache 分片最大体积（MB）
-        "cache_max_file_mb": 256,
+        "cache_max_file_mb": 1024,
         # cache parquet row group 大小
-        "cache_row_group_size": 4000,
+        "cache_row_group_size": 20000,
         # cache 分桶数量（按 post_id 稳定哈希）
-        "cache_bucket_count": 256,
+        "cache_bucket_count": 1024,
         # 同时打开的 cache 分区 writer 上限（控制 FD 与内存）
-        "max_open_cache_partitions": 16,
+        "max_open_cache_partitions": 128,
     },
     "io": {
         # 每个 GPU worker 的预取线程数
         "prefetch_workers": 64,
         # 每个 GPU worker 的预取并发窗口
-        "prefetch_inflight": 128,
+        "prefetch_inflight": 256,
         # 每张 GPU 卡启动的 cache worker 数
         "cache_workers_per_gpu": 8,
         # 是否按 cache_workers_per_gpu 自动缩放每 worker 预取参数
@@ -208,13 +208,13 @@ CONFIG = {
         # URL 模式下拼接的图片扩展名（不带点）
         "cache_image_extension": "webp",
         # HTTP 取图超时（秒）
-        "cache_http_timeout": 10.0,
+        "cache_http_timeout": 30.0,
         # HTTP 重试次数
-        "cache_http_retries": 2,
+        "cache_http_retries": 5,
         # HTTP 退避系数
         "cache_http_backoff": 0.3,
         # 匹配阶段 CPU 侧 worker 数（用于消费 cache 行）
-        "match_workers": 48,
+        "match_workers": 128,
         # 单图 reference 数量超过该阈值时才启用异步并发
         "match_ref_async_threshold": 4,
         # 匹配并发模式：refs（按参考图并发）| tasks（按图片任务并发）
@@ -224,7 +224,7 @@ CONFIG = {
         # 小 bucket 合并阈值（按图片任务数）；0 表示不合并
         "match_bucket_merge_min_images": 0,
         # GPU 设备列表，逗号分隔
-        "gpu_device_ids": "0,1",
+        "gpu_device_ids": "0,1,2,3,4,5,6,7",
         # GPU 任务分发策略：post-hash（同 post 稳定落同卡）| round-robin
         "gpu_task_split": "post-hash",
         # GPU 结果回传队列上限
