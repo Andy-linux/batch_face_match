@@ -132,7 +132,7 @@ CONFIG = {
         # - all-pairs：处理 pairs 中全部关联参考图
         "reference_scope": "active-posts",
         # 从 pairs.csv 载入 post_id 的上限；0 表示不限制（用于小流量试跑）
-        "max_posts": 1000,
+        "max_posts": 0,
         # pairs 中 reference_id 不在 references 输入里的处理策略：skip | error
         "missing_ref_policy": "skip",
         # pairs 中 post_id 没有可用 post 图的处理策略：skip | emit | error
@@ -194,12 +194,13 @@ CONFIG = {
     },
     "io": {
         # 每个 GPU worker 的预取线程数
-        "prefetch_workers": 64,
+        "prefetch_workers": 48,
         # 每个 GPU worker 的预取并发窗口
-        "prefetch_inflight": 256,
+        "prefetch_inflight": 144,
         # 每张 GPU 卡启动的 cache worker 数
-        "cache_workers_per_gpu": 8,
+        "cache_workers_per_gpu": 6,
         # 是否按 cache_workers_per_gpu 自动缩放每 worker 预取参数
+
         "cache_prefetch_autoscale": True,
         # 预取结果消费模式：fifo | as-completed
         "prefetch_consume_mode": "as-completed",
