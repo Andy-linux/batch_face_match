@@ -454,7 +454,12 @@ M3-P0 当前落地项：
    - `emit_annotated_images=False` 时仅运行 cache+match 主链路，避免标注 I/O 干扰主吞吐。
    - `annotated_sample_rate` 仍按 task_key 稳定采样，且采样/路径配置只影响 annotate 的 `stage_key`。
 
-8. **参数解析与校验增强已落地**
+8. **cache 检测汇总输出已落地（Now）**
+   - 新增 `emit_cache_detection_summary` + `cache_detection_summary_root`。
+   - cache 阶段结束后可自动生成扁平 parquet 汇总（含 `row_type=image/face` 的检测字段，去掉 embedding）。
+   - 用于替代按 bucket 分片直读，便于统计和下游利用。
+
+9. **参数解析与校验增强已落地**
    - `normalize_args` 统一清洗空字符串/`None` 文本，标准化 URL/扩展名/GPU 列表。
    - 新增参数范围校验：采样率、worker 数、bucket merge 阈值等。
    - 运行 meta 已包含关键新参数与 cache effective 参数快照。
@@ -475,6 +480,8 @@ M3-P0 当前落地项：
 10. `match_parallel_mode=tasks`
 11. `match_bucket_prefetch=True`
 12. `match_bucket_merge_min_images=0`
+13. `emit_cache_detection_summary=True`
+14. `cache_detection_summary_root=output/cache_detection_summary`
 
 ### 10.3 现阶段风险与注意点
 

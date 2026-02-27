@@ -153,6 +153,10 @@ CONFIG = {
         "result_root": "output/match_results",
         # cache-post-faces 阶段输出根目录
         "cache_root": "output/post_face_cache",
+        # cache 检测汇总输出目录（扁平 parquet，便于直接消费）
+        "cache_detection_summary_root": "output/cache_detection_summary",
+        # 是否输出 cache 检测汇总（单独汇总 image/face 检测结果）
+        "emit_cache_detection_summary": True,
         # 标注图输出根目录
         "annotated_image_root": "output/match_annotated_images",
         # 是否输出标注图（仅匹配阶段有效）
@@ -190,11 +194,11 @@ CONFIG = {
     },
     "io": {
         # 每个 GPU worker 的预取线程数
-        "prefetch_workers": 32,
+        "prefetch_workers": 64,
         # 每个 GPU worker 的预取并发窗口
-        "prefetch_inflight": 64,
+        "prefetch_inflight": 128,
         # 每张 GPU 卡启动的 cache worker 数
-        "cache_workers_per_gpu": 4,
+        "cache_workers_per_gpu": 8,
         # 是否按 cache_workers_per_gpu 自动缩放每 worker 预取参数
         "cache_prefetch_autoscale": True,
         # 预取结果消费模式：fifo | as-completed
@@ -260,9 +264,9 @@ CONFIG = {
     },
     "decision": {
         # MATCH 判定阈值
-        "match_threshold": 0.15,
+        "match_threshold": 0.25,
         # MAYBE 判定阈值（低于 match_threshold，高于该值则为 MAYBE）
-        "suspect_threshold": 0.10,
+        "suspect_threshold": 0.15,
         # 是否输出图片内所有脸的比对结果（False 时仅输出最佳脸）
         "emit_all_faces": False,
         # 当 post 无图时是否按每个 reference 输出 POST_NO_IMAGES 行
@@ -1656,6 +1660,11 @@ def get_cache_schema() -> pa_types.Schema:
         ]
     )
 
+def get_cache_detection_summary_schema() -> pa_types.Schema:
+    cache_schema = get_cache_schema()
+    fields = [field for field in cache_schema if field.name != "embedding"]
+    return pa.schema(fields)
+
 class RollingParquetSink:
     def __init__(
         self,
@@ -1687,10 +1696,28 @@ class RollingParquetSink:
         self._writer = None
         self._tmp_path: Optional[Path] = None
         self._final_path: Optional[Path] = None
-        self._part_index = 1
+        self._part_index = self._discover_next_part_index()
         self._current_rows = 0
         self._current_bytes = 0
         self._files: List[str] = []
+
+    def _discover_next_part_index(self) -> int:
+        max_index = 0
+        prefix = f"{self.file_prefix}_part_"
+        suffix = ".parquet"
+        for path in self.output_dir.glob(f"{self.file_prefix}_part_*.parquet"):
+            if not path.is_file():
+                continue
+            name = path.name
+            if not name.startswith(prefix) or not name.endswith(suffix):
+                continue
+            part_text = name[len(prefix) : -len(suffix)]
+            if not part_text.isdigit():
+                continue
+            part_index = int(part_text)
+            if part_index > max_index:
+                max_index = part_index
+        return max_index + 1
 
     def _normalize_row(self, row: dict) -> dict:
         return {name: row.get(name) for name in self._field_names}
@@ -3649,6 +3676,83 @@ def run_cache_stage(
     stats["task_state_counts"] = state.stage_counts(stage)
     return stats
 
+def run_cache_detection_summary_stage(
+    args: argparse.Namespace,
+    run_ctx: RunContext,
+    cache_root: Path,
+    summary_output_root: Path,
+    file_prefix_filter: Optional[str],
+    expected_run_id: Optional[str],
+) -> dict:
+    schema = get_cache_detection_summary_schema()
+    columns = [field.name for field in schema]
+
+    summary_output_root.mkdir(parents=True, exist_ok=True)
+    sink = RollingParquetSink(
+        output_dir=summary_output_root,
+        file_prefix=f"cache_detection_{run_ctx.run_label}",
+        schema=schema,
+        flush_rows=args.cache_flush_rows,
+        max_rows_per_file=args.cache_max_rows_per_file,
+        max_file_mb=args.cache_max_file_mb,
+        row_group_size=args.cache_row_group_size,
+        compression=args.compression,
+    )
+
+    stats: Dict[str, Any] = {
+        "files_scanned": 0,
+        "rows_scanned": 0,
+        "rows_written": 0,
+        "image_rows_written": 0,
+        "face_rows_written": 0,
+    }
+    start = time.time()
+
+    post_bucket_root = cache_root / "post_bucket"
+    if post_bucket_root.exists():
+        bucket_dirs = sorted(post_bucket_root.glob("*"), key=lambda path: path.as_posix())
+    else:
+        bucket_dirs = []
+
+    for bucket_dir in bucket_dirs:
+        if not bucket_dir.is_dir():
+            continue
+        parquet_files = sorted(
+            bucket_dir.glob("*.parquet"),
+            key=lambda path: path.as_posix(),
+        )
+        if file_prefix_filter:
+            parquet_files = [
+                path
+                for path in parquet_files
+                if path.name.startswith(file_prefix_filter)
+            ]
+
+        for parquet_file in parquet_files:
+            stats["files_scanned"] += 1
+            file_reader = pq.ParquetFile(str(parquet_file))
+            for batch in file_reader.iter_batches(batch_size=4096, columns=columns):
+                rows = batch.to_pylist()
+                stats["rows_scanned"] += len(rows)
+                for row in rows:
+                    if expected_run_id is not None and str(row.get("run_id") or "") != expected_run_id:
+                        continue
+                    sink.write_row(row)
+                    stats["rows_written"] += 1
+                    row_type = str(row.get("row_type") or "")
+                    if row_type == "image":
+                        stats["image_rows_written"] += 1
+                    elif row_type == "face":
+                        stats["face_rows_written"] += 1
+
+    sink.close()
+
+    elapsed = time.time() - start
+    stats["elapsed_seconds"] = elapsed
+    stats["rows_per_second"] = stats["rows_written"] / max(elapsed, 1e-6)
+    stats["summary_output_root"] = str(summary_output_root)
+    return stats
+
 # -----------------------------------------------------------------------------
 # 匹配阶段
 # -----------------------------------------------------------------------------
@@ -4933,6 +5037,18 @@ def cleanup_run_stage_files(output_dir: Path, file_prefix: str) -> int:
         print(f"[warn] removed {removed} stale files for prefix '{file_prefix}' in {output_dir}")
     return removed
 
+def cleanup_partitioned_cache_stage_files(cache_root: Path, file_prefix: str) -> int:
+    removed = 0
+    post_bucket_root = cache_root / "post_bucket"
+    if not post_bucket_root.exists():
+        return removed
+
+    for bucket_dir in sorted(post_bucket_root.glob("*"), key=lambda item: item.as_posix()):
+        if not bucket_dir.is_dir():
+            continue
+        removed += cleanup_run_stage_files(bucket_dir, file_prefix)
+    return removed
+
 def normalize_output_root_from_legacy_arg(args: argparse.Namespace) -> None:
     if not args.output_parquet:
         return
@@ -4956,6 +5072,7 @@ def normalize_args(args: argparse.Namespace) -> None:
 
     args.output_root = clean_optional_text(args.output_root)
     args.cache_root = clean_optional_text(args.cache_root)
+    args.cache_detection_summary_root = clean_optional_text(args.cache_detection_summary_root)
     args.annotated_image_root = clean_optional_text(args.annotated_image_root)
     args.cache_input_root = clean_optional_text(args.cache_input_root)
     args.output_meta_json = clean_optional_text(args.output_meta_json)
@@ -5034,6 +5151,11 @@ def validate_args(args: argparse.Namespace) -> None:
 
     if not args.cache_root:
         raise ValueError("cache-root is required")
+
+    if args.emit_cache_detection_summary and not args.cache_detection_summary_root:
+        raise ValueError(
+            "cache-detection-summary-root is required when emit-cache-detection-summary is enabled"
+        )
 
     if args.emit_annotated_images and not args.annotated_image_root:
         raise ValueError("annotated-image-root is required when emit-annotated-images is enabled")
@@ -5190,6 +5312,16 @@ def parse_args() -> argparse.Namespace:
 
     parser.add_argument("--output-root", default=cfg_output["result_root"])
     parser.add_argument("--cache-root", default=cfg_output["cache_root"])
+    parser.add_argument(
+        "--emit-cache-detection-summary",
+        action=argparse.BooleanOptionalAction,
+        default=cfg_output["emit_cache_detection_summary"],
+        help="Write flattened cache detection summary parquet outputs",
+    )
+    parser.add_argument(
+        "--cache-detection-summary-root",
+        default=cfg_output["cache_detection_summary_root"],
+    )
     parser.add_argument(
         "--emit-annotated-images",
         action=argparse.BooleanOptionalAction,
@@ -5428,6 +5560,8 @@ def build_meta(
             "suspect_threshold": args.suspect_threshold,
             "emit_all_faces": args.emit_all_faces,
             "emit_post_no_images_rows": args.emit_post_no_images_rows,
+            "emit_cache_detection_summary": args.emit_cache_detection_summary,
+            "cache_detection_summary_root": args.cache_detection_summary_root,
             "emit_annotated_images": args.emit_annotated_images,
             "annotated_sample_rate": args.annotated_sample_rate,
             "annotated_image_root": args.annotated_image_root,
@@ -5651,6 +5785,12 @@ def main() -> None:
     stage_keys = compute_stage_keys(args, base_dir, input_key)
     run_ctx = init_or_resume_run_context(args, state, base_dir, input_key)
 
+    cache_detection_summary_dir: Optional[Path] = None
+    if args.emit_cache_detection_summary:
+        cache_summary_root = resolve_path(args.cache_detection_summary_root, base_dir)
+        cache_detection_summary_dir = cache_summary_root
+        cache_detection_summary_dir.mkdir(parents=True, exist_ok=True)
+
     annotated_run_dir: Optional[Path] = None
     if args.emit_annotated_images:
         annotated_root = resolve_path(args.annotated_image_root, base_dir)
@@ -5678,6 +5818,9 @@ def main() -> None:
     print(f"Run date: {run_ctx.run_date}")
     print(f"Result output: {run_ctx.result_run_dir}")
     print(f"Cache output: {run_ctx.cache_run_dir}")
+    print(f"Cache detection summary: enabled={args.emit_cache_detection_summary}")
+    if cache_detection_summary_dir is not None:
+        print(f"Cache detection summary output: {cache_detection_summary_dir}")
     print(
         "Annotated images: "
         f"enabled={args.emit_annotated_images} sample_rate={args.annotated_sample_rate}"
@@ -5869,6 +6012,7 @@ def main() -> None:
         "reference_cache": reference_cache_stats,
         "ref_embed": reference_embed_stats,
         "cache": None,
+        "cache_detection_summary": None,
         "match": None,
         "annotate": None,
     }
@@ -5879,12 +6023,17 @@ def main() -> None:
 
     try:
         if args.run_mode in {"full", "cache-post-faces"}:
-            prepare_stage_resume(
+            cache_stage_reset = prepare_stage_resume(
                 args=args,
                 state=state,
                 stage="cache",
                 stage_key=stage_keys["cache"],
             )
+            if cache_stage_reset:
+                cleanup_partitioned_cache_stage_files(
+                    cache_root=Path(run_ctx.cache_run_dir),
+                    file_prefix=f"cache_{run_ctx.run_label}",
+                )
             print("-" * 80)
             print("Stage: cache-post-faces")
             print(f"[DEBUG] Starting cache stage with {len(image_tasks)} image tasks")
@@ -5903,6 +6052,30 @@ def main() -> None:
                 f"speed={cache_stats['images_per_second']:.2f} img/s"
             )
             print(f"[DEBUG] Cache stage stats: {cache_stats['task_state_counts']}")
+
+            if cache_detection_summary_dir is not None:
+                print("-" * 80)
+                print("Stage: cache-detection-summary")
+                cleanup_run_stage_files(
+                    output_dir=cache_detection_summary_dir,
+                    file_prefix=f"cache_detection_{run_ctx.run_label}",
+                )
+                cache_detection_summary_stats = run_cache_detection_summary_stage(
+                    args=args,
+                    run_ctx=run_ctx,
+                    cache_root=Path(run_ctx.cache_run_dir),
+                    summary_output_root=cache_detection_summary_dir,
+                    file_prefix_filter=f"cache_{run_ctx.run_label}",
+                    expected_run_id=run_ctx.run_id,
+                )
+                stats["cache_detection_summary"] = cache_detection_summary_stats
+                print(
+                    "cache-detection-summary done: "
+                    f"rows={cache_detection_summary_stats['rows_written']} "
+                    f"images={cache_detection_summary_stats['image_rows_written']} "
+                    f"faces={cache_detection_summary_stats['face_rows_written']} "
+                    f"speed={cache_detection_summary_stats['rows_per_second']:.2f} row/s"
+                )
 
         if args.run_mode in {"full", "match-from-cache"}:
             match_stage_reset = prepare_stage_resume(
@@ -6032,6 +6205,11 @@ def main() -> None:
     print("Done")
     if stats.get("cache"):
         print(f"Cache output: {run_ctx.cache_run_dir}")
+    if stats.get("cache_detection_summary"):
+        print(
+            "Cache detection summary output: "
+            f"{stats['cache_detection_summary'].get('summary_output_root')}"
+        )
     if stats.get("match"):
         print(f"Result output: {run_ctx.result_run_dir}")
         if annotated_run_dir is not None:
@@ -6065,6 +6243,9 @@ def main() -> None:
             "cache_input_root": str(resolve_path(args.cache_input_root, base_dir))
             if args.cache_input_root
             else run_ctx.cache_run_dir,
+            "cache_detection_summary_dir": str(cache_detection_summary_dir)
+            if cache_detection_summary_dir is not None
+            else None,
             "annotated_image_run_dir": str(annotated_run_dir)
             if annotated_run_dir is not None
             else None,

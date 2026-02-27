@@ -109,6 +109,8 @@
 |---|---|---|
 | `output.result_root` | `--output-root` | 匹配结果根目录。实际写入目录为：`<output-root>/match_run_<timestamp>_part_xxxxxx.parquet`（同目录滚动文件）。 |
 | `output.cache_root` | `--cache-root` | post 人脸缓存根目录。实际写入目录为：`<cache-root>/post_bucket/<bucket>/cache_run_<timestamp>_part_xxxxxx.parquet`。 |
+| `output.emit_cache_detection_summary` | `--emit-cache-detection-summary / --no-emit-cache-detection-summary` | 是否输出 cache 检测汇总（扁平 parquet，便于直接查询/统计）。 |
+| `output.cache_detection_summary_root` | `--cache-detection-summary-root` | cache 检测汇总输出目录。输出文件前缀：`cache_detection_<run_label>_part_xxxxxx.parquet`。 |
 | `output.annotated_image_root` | `--annotated-image-root` | 标注图输出根目录。启用 `--emit-annotated-images` 后由独立 `annotate` 阶段写入该目录（扁平文件名，不保留原路径层级）。 |
 | `output.emit_annotated_images` | `--emit-annotated-images / --no-emit-annotated-images` | 是否启用标注图阶段。关闭时仅执行 cache+match 主链路，吞吐不受标注 I/O 影响。 |
 | `output.reference_cache_root` | `--reference-cache-root` | 参考图 embedding 缓存目录（`--reference-cache` 开启时生效）。 |
