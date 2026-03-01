@@ -194,9 +194,9 @@ CONFIG = {
     },
     "io": {
         # 每个 GPU worker 的预取线程数
-        "prefetch_workers": 48,
+        "prefetch_workers": 120,
         # 每个 GPU worker 的预取并发窗口
-        "prefetch_inflight": 144,
+        "prefetch_inflight": 240,
         # 每张 GPU 卡启动的 cache worker 数
         "cache_workers_per_gpu": 6,
         # 是否按 cache_workers_per_gpu 自动缩放每 worker 预取参数
