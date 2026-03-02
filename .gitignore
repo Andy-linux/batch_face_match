@@ -34,6 +34,7 @@ Thumbs.db
 # --- Runtime data (project-specific) ---
 input/
 output/
+full_output/
 test_output.jpg
 ref/
 
